@@ -54,6 +54,11 @@ QMap<QString, QString> lowerNameToActualFile(const QDir& dir) {
 }
 
 #if defined(ANALOGVU_HAS_LIBZIP) && (ANALOGVU_HAS_LIBZIP == 1)
+bool isParentReferencePath(const QString& cleaned) {
+    return cleaned.startsWith(QStringLiteral("../")) || cleaned == QStringLiteral("..") ||
+           cleaned.contains(QStringLiteral("/../"));
+}
+
 bool isSafeZipEntryPath(const QString& entryName) {
     if (entryName.isEmpty())
         return false;
@@ -63,9 +68,7 @@ bool isSafeZipEntryPath(const QString& entryName) {
     const QString cleaned = QDir::cleanPath(entryName);
     if (cleaned == QStringLiteral(".") || cleaned.isEmpty())
         return false;
-    if (cleaned.startsWith(QStringLiteral("../")) || cleaned == QStringLiteral(".."))
-        return false;
-    if (cleaned.contains(QStringLiteral("/../")))
+    if (isParentReferencePath(cleaned))
         return false;
 
     // Avoid Windows drive paths like C:\...
@@ -450,6 +453,21 @@ bool writeSkinJson(const QDir& skinDir, const QJsonObject& root, QString* errorO
     return true;
 }
 
+bool copyAssetsAndWriteJson(const QDir& aimpRoot, const SkinAssets& assets, const QDir& skinDir,
+                            const QString& finalDirName, const QString& zipFileName,
+                            const MeterSet& meters, QString* errorOut) {
+    QString copyError;
+    const bool copied = copySkinAssets(aimpRoot, assets, skinDir.filePath(QStringLiteral("single")),
+                                       skinDir.filePath(QStringLiteral("stereo/left")),
+                                       skinDir.filePath(QStringLiteral("stereo/right")), &copyError);
+    if (!copied) {
+        if (errorOut)
+            *errorOut = copyError;
+        return false;
+    }
+    return writeSkinJson(skinDir, buildSkinJson(finalDirName, assets.isStereo, zipFileName, meters), errorOut);
+}
+
 } // namespace
 
 SkinImporter::ImportResult SkinImporter::importAimpZip(const QString& zipFilePath) const {
@@ -504,17 +522,8 @@ SkinImporter::ImportResult SkinImporter::importAimpZip(const QString& zipFilePat
         return result;
     }
 
-    QString copyError;
-    const bool copied = copySkinAssets(aimpRoot, assets, skinDir.filePath(QStringLiteral("single")),
-                                       skinDir.filePath(QStringLiteral("stereo/left")),
-                                       skinDir.filePath(QStringLiteral("stereo/right")), &copyError);
-    if (!copied) {
-        result.error = copyError;
-        return result;
-    }
-
-    if (!writeSkinJson(skinDir, buildSkinJson(finalDirName, assets.isStereo, zipInfo.fileName(), meters),
-                       &result.error)) {
+    if (!copyAssetsAndWriteJson(aimpRoot, assets, skinDir, finalDirName, zipInfo.fileName(), meters,
+                                &result.error)) {
         return result;
     }
 

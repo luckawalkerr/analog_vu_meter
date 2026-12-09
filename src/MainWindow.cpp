@@ -53,10 +53,13 @@ AudioCapture::Options effectiveAudioOptions(AudioCapture::Options options) {
 void applyVuRange(AudioCapture& audio, const VUSkinPackage* package) {
     if (!package) {
         audio.setVuRange(AudioCapture::kDefaultMinVu, AudioCapture::kDefaultMaxVu);
+        audio.setBallisticsMobility(0.10f, 0.05f);
         return;
     }
     const VUMeterCalibration& calib = package->single.calib;
     audio.setVuRange(static_cast<float>(calib.minLevel), static_cast<float>(calib.maxLevel));
+    audio.setBallisticsMobility(static_cast<float>(calib.mobilityPos),
+                                static_cast<float>(calib.mobilityNeg));
 }
 
 } // namespace
@@ -435,9 +438,7 @@ void MainWindow::saveWindowGeometry() {
     settings.setValue(QStringLiteral("window/maximized"), isMaximized());
 }
 
-void MainWindow::restoreAppearanceSettings() {
-    QSettings settings = appSettings();
-
+void MainWindow::restoreWindowGeometry(QSettings& settings) {
     const QByteArray geom = settings.value(QStringLiteral("window/geometry")).toByteArray();
     if (!geom.isEmpty()) {
         restoreGeometry(geom);
@@ -461,6 +462,12 @@ void MainWindow::restoreAppearanceSettings() {
     } else if (savedW >= minimumWidth() && savedH >= minimumHeight() && size() != QSize(savedW, savedH)) {
         resize(savedW, savedH);
     }
+}
+
+void MainWindow::restoreAppearanceSettings() {
+    QSettings settings = appSettings();
+
+    restoreWindowGeometry(settings);
 
     const int styleValue =
         settings.value(QStringLiteral("appearance/style"), static_cast<int>(VUMeterStyle::Skin)).toInt();

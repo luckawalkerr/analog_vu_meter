@@ -192,6 +192,10 @@ add_executable(test_scale tests/test_scale.cpp src/VUMeterScale.cpp)
 target_include_directories(test_scale PRIVATE src)
 target_link_libraries(test_scale PRIVATE Qt6::Core)
 
+# Teste do DSP (RMS, gate de repouso do batente, convergência em silêncio)
+add_executable(test_dsp test_dsp.cpp src/VuAudioDsp.cpp src/VUBallistics.cpp)
+target_include_directories(test_dsp PRIVATE src)
+
 # Smoke test do importador de skin AIMP
 if(ANALOGVU_HAS_LIBZIP)
     add_executable(test_skin_import tests/test_skin_import.cpp)

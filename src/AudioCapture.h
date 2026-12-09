@@ -20,11 +20,14 @@ typedef struct OpaqueAudioQueue* AudioQueueRef;
 #else
 // Forward declarations for PulseAudio types
 struct pa_mainloop;
+struct pa_mainloop_api;
 struct pa_context;
 struct pa_stream;
 struct pa_sink_info;
 struct pa_source_info;
 struct pa_server_info;
+struct pa_time_event;
+struct timeval;
 #endif
 
 class AudioCapture final : public QObject {
@@ -76,6 +79,7 @@ class AudioCapture final : public QObject {
     static constexpr float kDefaultMinVu = -22.0f;
     static constexpr float kDefaultMaxVu = 3.0f;
     void setVuRange(float minVu, float maxVu);
+    void setBallisticsMobility(float mobilityPos, float mobilityNeg);
 
     float leftVuDb() const;
     float rightVuDb() const;
@@ -109,6 +113,16 @@ class AudioCapture final : public QObject {
     static void source_info_callback(pa_context* c, const pa_source_info* si, int is_last, void* userdata);
     static void stream_state_callback(pa_stream* s, void* userdata);
     static void stream_read_callback(pa_stream* s, size_t length, void* userdata);
+
+    // Idle watchdog: PulseAudio stops delivering data when the sink goes
+    // idle, which used to freeze the needle mid-fall. This timer runs on
+    // the same mainloop thread as stream_read_callback (no race) and
+    // feeds silence through the normal DSP path so the needle still
+    // settles at the batente.
+    static void idle_timeout_callback(pa_mainloop_api* api, pa_time_event* e, const struct timeval* tv,
+                                      void* userdata);
+    void armIdleWatchdog();
+    void disarmIdleWatchdog();
 #endif
 
   private:
@@ -126,6 +140,8 @@ class AudioCapture final : public QObject {
     // UI thread on skin change, read on the PulseAudio callback thread.
     std::atomic<float> minVu_{kDefaultMinVu};
     std::atomic<float> maxVu_{kDefaultMaxVu};
+    std::atomic<float> mobilityPos_{0.10f};
+    std::atomic<float> mobilityNeg_{0.05f};
 
     std::atomic<bool> running_{false};
 
@@ -154,6 +170,11 @@ class AudioCapture final : public QObject {
     // e causavam click na troca de dispositivo.
     VuAudioDspState dspState_;
     std::vector<float> floatBuffer_;
+
+    // Watchdog state (PA mainloop thread only, except the atomic clock).
+    std::atomic<qint64> lastCallbackMs_{0};
+    pa_time_event* idleEvent_ = nullptr;
+    std::vector<float> silenceBuffer_;
 #endif
 
     VUBallistics ballisticsL_;

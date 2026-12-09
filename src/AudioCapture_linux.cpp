@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <QByteArray>
+#include <QDebug>
 #include <QElapsedTimer>
 #include <QPair>
 #include <pulse/pulseaudio.h>
@@ -66,6 +67,110 @@ void convertCaptureToFloat(pa_sample_format_t format, const void* src, float* ds
     default:
         break;
     }
+}
+
+struct EnumerateSourceContext {
+    QList<AudioCapture::DeviceInfo>* result;
+    QString defaultName;
+};
+
+struct SinkListContext {
+    QString* out;
+    QString defaultName;
+};
+
+struct SourceListContext {
+    QString* out;
+    QString defaultName;
+};
+
+void paReadyFlagCallback(pa_context* c, void* userdata) {
+    auto* flag = static_cast<bool*>(userdata);
+    pa_context_state_t st = pa_context_get_state(c);
+    if (st == PA_CONTEXT_READY || st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED)
+        *flag = true;
+}
+
+void enumerateSourceCallback(pa_context*, const pa_source_info* info, int eol, void* userdata) {
+    if (eol > 0 || !info)
+        return;
+
+    auto* ctx = static_cast<EnumerateSourceContext*>(userdata);
+
+    AudioCapture::DeviceInfo device;
+    device.name = QString::fromUtf8(info->description);
+    device.uid = QString::fromUtf8(info->name);
+    device.channels = static_cast<int>(info->sample_spec.channels);
+    device.isInput = true;
+    device.isDefault = (QString::fromUtf8(info->name) == ctx->defaultName);
+
+    ctx->result->append(device);
+}
+
+void sinkListCallback(pa_context*, const pa_sink_info* info, int eol, void* userdata) {
+    if (eol > 0 || !info)
+        return;
+
+    auto* ctx = static_cast<SinkListContext*>(userdata);
+
+    bool isDefault = (QString::fromUtf8(info->name) == ctx->defaultName);
+
+    ctx->out->append(
+        QString("Sink: %1%2\n").arg(QString::fromUtf8(info->name)).arg(isDefault ? "   [DEFAULT]" : ""));
+    ctx->out->append(QString("  Description: %1\n").arg(QString::fromUtf8(info->description)));
+    ctx->out->append(QString("  Monitor source: %1\n\n").arg(QString::fromUtf8(info->monitor_source_name)));
+}
+
+void sourceListCallback(pa_context*, const pa_source_info* info, int eol, void* userdata) {
+    if (eol > 0 || !info)
+        return;
+
+    auto* ctx = static_cast<SourceListContext*>(userdata);
+
+    bool isDefault = (QString::fromUtf8(info->name) == ctx->defaultName);
+
+    ctx->out->append(
+        QString("Source: %1%2\n").arg(QString::fromUtf8(info->name)).arg(isDefault ? "   [DEFAULT]" : ""));
+    ctx->out->append(QString("  Description: %1\n\n").arg(QString::fromUtf8(info->description)));
+}
+
+bool waitForPaContextReady(pa_mainloop* ml, pa_context* ctx) {
+    bool ready = false;
+    int ret = 0;
+
+    pa_context_set_state_callback(ctx, &paReadyFlagCallback, &ready);
+    pa_context_connect(ctx, nullptr, PA_CONTEXT_NOFLAGS, nullptr);
+
+    while (!ready)
+        pa_mainloop_iterate(ml, 1, &ret);
+
+    // 'ready' lives on this frame: the callback must not outlive it. Clearing
+    // also keeps the context free of callbacks that the callers never read.
+    pa_context_set_state_callback(ctx, nullptr, nullptr);
+
+    return pa_context_get_state(ctx) == PA_CONTEXT_READY;
+}
+
+void runPaOperation(pa_mainloop* ml, pa_operation* op) {
+    int ret = 0;
+    while (pa_operation_get_state(op) == PA_OPERATION_RUNNING)
+        pa_mainloop_iterate(ml, 1, &ret);
+    pa_operation_unref(op);
+}
+
+// Idle watchdog tick: 50 ms keeps the simulated fall at real-time speed
+// (the DSP caps dt at 50 ms per call).
+constexpr int kIdleTickMs = 50;
+
+qint64 monotonicMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// Deadline for the idle watchdog on the rttime clock (monotonic), in usec.
+pa_usec_t nextIdleTickRt() {
+    return pa_rtclock_now() + static_cast<pa_usec_t>(kIdleTickMs) * 1000;
 }
 
 } // namespace
@@ -143,6 +248,9 @@ void AudioCapture::stop() {
         thread_.join();
     }
 
+    // Mainloop thread is done: no more timer dispatches, safe to free.
+    disarmIdleWatchdog();
+
     if (stream_) {
         pa_stream_disconnect(stream_);
         pa_stream_unref(stream_);
@@ -158,6 +266,98 @@ void AudioCapture::stop() {
         mainloop_ = nullptr;
     }
     streamState_.store(0, std::memory_order_relaxed);
+}
+
+void AudioCapture::disarmIdleWatchdog() {
+    if (!idleEvent_) {
+        return;
+    }
+    if (mainloop_) {
+        pa_mainloop_get_api(mainloop_)->time_free(idleEvent_);
+    }
+    idleEvent_ = nullptr;
+}
+
+void AudioCapture::armIdleWatchdog() {
+    if (idleEvent_ || !context_) {
+        return;
+    }
+    if (qEnvironmentVariableIsSet("VU_DEBUG")) {
+        qDebug() << "VU: stream READY, idle watchdog armed";
+    }
+    lastCallbackMs_.store(monotonicMs(), std::memory_order_relaxed);
+
+    // rttime expects the mainloop monotonic clock (pa_rtclock_now). Wall-clock
+    // values (pa_gettimeofday) schedule the event in the far future, so it
+    // never fires and a suspended sink leaves the needle frozen mid-scale.
+    idleEvent_ = pa_context_rttime_new(context_, nextIdleTickRt(), &AudioCapture::idle_timeout_callback, this);
+}
+
+void AudioCapture::idle_timeout_callback(pa_mainloop_api* api, pa_time_event* e, const struct timeval* tv,
+                                         void* userdata) {
+    (void)api;
+    (void)tv;
+    auto* self = static_cast<AudioCapture*>(userdata);
+
+    // Rearm first: one-shot source that keeps ticking for the session.
+    pa_context_rttime_restart(self->context_, e, nextIdleTickRt());
+
+    if (!self->running_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (self->streamState_.load(std::memory_order_acquire) != 1 || !self->stream_) {
+        return;
+    }
+
+    // Data still flowing: the read callback owns the needle.
+    const qint64 now = monotonicMs();
+    if (now - self->lastCallbackMs_.load(std::memory_order_relaxed) < kIdleTickMs) {
+        return;
+    }
+
+    const pa_sample_spec* ss = pa_stream_get_sample_spec(self->stream_);
+    if (!ss || ss->channels < 1 || ss->rate < 1) {
+        return;
+    }
+
+    // Stream went idle (sink suspended with no playback): feed silence
+    // through the normal DSP path so ballistics keep integrating down
+    // to the batente instead of freezing mid-fall.
+    const unsigned int channels = ss->channels;
+    const unsigned int frames = ss->rate / (1000 / kIdleTickMs);
+    self->silenceBuffer_.assign(static_cast<size_t>(frames) * channels, 0.0f);
+
+    VuReferenceOptions ref;
+    ref.referenceDbfs = self->options_.referenceDbfs;
+    ref.referenceDbfsOverride = self->options_.referenceDbfsOverride;
+    ref.deviceType = self->options_.deviceType;
+
+    const float floorVu = self->minVu_.load(std::memory_order_relaxed);
+    float vuL = floorVu;
+    float vuR = floorVu;
+    self->ballisticsL_.setMobility(self->mobilityPos_.load(std::memory_order_relaxed),
+                                   self->mobilityNeg_.load(std::memory_order_relaxed));
+    self->ballisticsR_.setMobility(self->mobilityPos_.load(std::memory_order_relaxed),
+                                   self->mobilityNeg_.load(std::memory_order_relaxed));
+    processInterleavedFloatAudioToVuDb(self->silenceBuffer_.data(),
+                                        frames,
+                                        channels,
+                                        static_cast<float>(ss->rate),
+                                        ref,
+                                        self->ballisticsL_,
+                                        self->ballisticsR_,
+                                        self->dspState_,
+                                        floorVu,
+                                        self->maxVu_.load(std::memory_order_relaxed),
+                                        vuL,
+                                        vuR);
+
+    self->leftVuDb_.store(vuL, std::memory_order_relaxed);
+    self->rightVuDb_.store(vuR, std::memory_order_relaxed);
+
+    if (qEnvironmentVariableIsSet("VU_DEBUG")) {
+        qDebug() << "VU idle watchdog: silence fed, vuL =" << vuL << "floor" << floorVu;
+    }
 }
 
 bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
@@ -233,6 +433,11 @@ void AudioCapture::setVuRange(float minVu, float maxVu) {
     maxVu_.store(maxVu, std::memory_order_relaxed);
 }
 
+void AudioCapture::setBallisticsMobility(float mobilityPos, float mobilityNeg) {
+    mobilityPos_.store(mobilityPos, std::memory_order_relaxed);
+    mobilityNeg_.store(mobilityNeg, std::memory_order_relaxed);
+}
+
 float AudioCapture::leftVuDb() const { return leftVuDb_.load(std::memory_order_relaxed); }
 
 float AudioCapture::rightVuDb() const { return rightVuDb_.load(std::memory_order_relaxed); }
@@ -251,23 +456,7 @@ QList<AudioCapture::DeviceInfo> AudioCapture::enumerateInputDevices() {
         return result;
     }
 
-    bool ready = false;
-    int ret = 0;
-
-    auto ctx_state_cb = [](pa_context* c, void* userdata) {
-        auto* flag = static_cast<bool*>(userdata);
-        pa_context_state_t st = pa_context_get_state(c);
-        if (st == PA_CONTEXT_READY || st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED)
-            *flag = true;
-    };
-
-    pa_context_set_state_callback(ctx, ctx_state_cb, &ready);
-    pa_context_connect(ctx, nullptr, PA_CONTEXT_NOFLAGS, nullptr);
-
-    while (!ready)
-        pa_mainloop_iterate(ml, 1, &ret);
-
-    if (pa_context_get_state(ctx) != PA_CONTEXT_READY) {
+    if (!waitForPaContextReady(ml, ctx)) {
         pa_context_disconnect(ctx);
         pa_context_unref(ctx);
         pa_mainloop_free(ml);
@@ -281,38 +470,11 @@ QList<AudioCapture::DeviceInfo> AudioCapture::enumerateInputDevices() {
         *defSource = QString::fromUtf8(info->default_source_name);
     };
 
-    pa_operation* op0 = pa_context_get_server_info(ctx, server_cb, &defaultSource);
-    while (pa_operation_get_state(op0) == PA_OPERATION_RUNNING)
-        pa_mainloop_iterate(ml, 1, &ret);
-    pa_operation_unref(op0);
+    runPaOperation(ml, pa_context_get_server_info(ctx, server_cb, &defaultSource));
 
     // Enumerate sources
-    struct SourceListContext {
-        QList<DeviceInfo>* result;
-        QString defaultName;
-    };
-
-    auto source_cb = [](pa_context*, const pa_source_info* info, int eol, void* userdata) {
-        if (eol > 0 || !info)
-            return;
-
-        auto* ctx = static_cast<SourceListContext*>(userdata);
-
-        DeviceInfo device;
-        device.name = QString::fromUtf8(info->description);
-        device.uid = QString::fromUtf8(info->name);
-        device.channels = static_cast<int>(info->sample_spec.channels);
-        device.isInput = true;
-        device.isDefault = (QString::fromUtf8(info->name) == ctx->defaultName);
-
-        ctx->result->append(device);
-    };
-
-    SourceListContext sourceCtx{&result, defaultSource};
-    pa_operation* op1 = pa_context_get_source_info_list(ctx, source_cb, &sourceCtx);
-    while (pa_operation_get_state(op1) == PA_OPERATION_RUNNING)
-        pa_mainloop_iterate(ml, 1, &ret);
-    pa_operation_unref(op1);
+    EnumerateSourceContext sourceCtx{&result, defaultSource};
+    runPaOperation(ml, pa_context_get_source_info_list(ctx, &enumerateSourceCallback, &sourceCtx));
 
     // Cleanup
     pa_context_disconnect(ctx);
@@ -337,24 +499,7 @@ QString AudioCapture::listDevicesString() {
         return "Failed to create PulseAudio context\n";
     }
 
-    bool ready = false;
-    int ret = 0;
-
-    // --- Context state callback ---
-    auto ctx_state_cb = [](pa_context* c, void* userdata) {
-        auto* flag = static_cast<bool*>(userdata);
-        pa_context_state_t st = pa_context_get_state(c);
-        if (st == PA_CONTEXT_READY || st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED)
-            *flag = true;
-    };
-
-    pa_context_set_state_callback(ctx, ctx_state_cb, &ready);
-    pa_context_connect(ctx, nullptr, PA_CONTEXT_NOFLAGS, nullptr);
-
-    while (!ready)
-        pa_mainloop_iterate(ml, 1, &ret);
-
-    if (pa_context_get_state(ctx) != PA_CONTEXT_READY) {
+    if (!waitForPaContextReady(ml, ctx)) {
         pa_context_disconnect(ctx);
         pa_context_unref(ctx);
         pa_mainloop_free(ml);
@@ -372,71 +517,20 @@ QString AudioCapture::listDevicesString() {
     };
 
     QPair<QString, QString> defaults;
-    pa_operation* op0 = pa_context_get_server_info(ctx, server_cb, &defaults);
-    while (pa_operation_get_state(op0) == PA_OPERATION_RUNNING)
-        pa_mainloop_iterate(ml, 1, &ret);
-    pa_operation_unref(op0);
+    runPaOperation(ml, pa_context_get_server_info(ctx, server_cb, &defaults));
 
     defaultSink = defaults.first;
     defaultSource = defaults.second;
 
-    // --- Context structs for callbacks ---
-    struct SinkListContext {
-        QString* out;
-        QString defaultName;
-    };
-
-    struct SourceListContext {
-        QString* out;
-        QString defaultName;
-    };
-
     // --- Enumerate sinks ---
     QString sinks;
-
-    auto sink_cb = [](pa_context*, const pa_sink_info* info, int eol, void* userdata) {
-        if (eol > 0 || !info)
-            return;
-
-        auto* ctx = static_cast<SinkListContext*>(userdata);
-
-        bool isDefault = (QString::fromUtf8(info->name) == ctx->defaultName);
-
-        ctx->out->append(
-            QString("Sink: %1%2\n").arg(QString::fromUtf8(info->name)).arg(isDefault ? "   [DEFAULT]" : ""));
-        ctx->out->append(QString("  Description: %1\n").arg(QString::fromUtf8(info->description)));
-        ctx->out->append(QString("  Monitor source: %1\n\n").arg(QString::fromUtf8(info->monitor_source_name)));
-    };
-
     SinkListContext sinkCtx{&sinks, defaultSink};
-
-    pa_operation* op1 = pa_context_get_sink_info_list(ctx, sink_cb, &sinkCtx);
-    while (pa_operation_get_state(op1) == PA_OPERATION_RUNNING)
-        pa_mainloop_iterate(ml, 1, &ret);
-    pa_operation_unref(op1);
+    runPaOperation(ml, pa_context_get_sink_info_list(ctx, &sinkListCallback, &sinkCtx));
 
     // --- Enumerate sources ---
     QString sources;
-
-    auto source_cb = [](pa_context*, const pa_source_info* info, int eol, void* userdata) {
-        if (eol > 0 || !info)
-            return;
-
-        auto* ctx = static_cast<SourceListContext*>(userdata);
-
-        bool isDefault = (QString::fromUtf8(info->name) == ctx->defaultName);
-
-        ctx->out->append(
-            QString("Source: %1%2\n").arg(QString::fromUtf8(info->name)).arg(isDefault ? "   [DEFAULT]" : ""));
-        ctx->out->append(QString("  Description: %1\n\n").arg(QString::fromUtf8(info->description)));
-    };
-
     SourceListContext sourceCtx{&sources, defaultSource};
-
-    pa_operation* op2 = pa_context_get_source_info_list(ctx, source_cb, &sourceCtx);
-    while (pa_operation_get_state(op2) == PA_OPERATION_RUNNING)
-        pa_mainloop_iterate(ml, 1, &ret);
-    pa_operation_unref(op2);
+    runPaOperation(ml, pa_context_get_source_info_list(ctx, &sourceListCallback, &sourceCtx));
 
     // Cleanup
     pa_context_disconnect(ctx);
@@ -501,6 +595,14 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
         pa_stream_drop(s);
         return;
     }
+    self->lastCallbackMs_.store(monotonicMs(), std::memory_order_relaxed);
+
+    if (qEnvironmentVariableIsSet("VU_DEBUG")) {
+        static int readCount = 0;
+        if (++readCount % 100 == 1) {
+            qDebug() << "VU: read callback, count" << readCount;
+        }
+    }
 
     // Read callbacks for a stream all run on the PulseAudio mainloop thread,
     // so one buffer is enough.
@@ -516,6 +618,10 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
     const float floorVu = self->minVu_.load(std::memory_order_relaxed);
     float vuL = floorVu;
     float vuR = floorVu;
+    const float mobilityPos = self->mobilityPos_.load(std::memory_order_relaxed);
+    const float mobilityNeg = self->mobilityNeg_.load(std::memory_order_relaxed);
+    self->ballisticsL_.setMobility(mobilityPos, mobilityNeg);
+    self->ballisticsR_.setMobility(mobilityPos, mobilityNeg);
     processInterleavedFloatAudioToVuDb(data,
                                         frames,
                                         channels,
@@ -541,6 +647,7 @@ void AudioCapture::stream_state_callback(pa_stream* s, void* userdata) {
     switch (pa_stream_get_state(s)) {
     case PA_STREAM_READY: {
         self->streamState_.store(1, std::memory_order_release);
+        self->armIdleWatchdog();
         break;
     }
     case PA_STREAM_FAILED: {

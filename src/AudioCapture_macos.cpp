@@ -12,6 +12,114 @@
 static constexpr float kMinVu = -22.0f;
 static constexpr float kMaxVu = 3.0f;
 
+namespace {
+
+bool failAudioQueueStart(QString* errorOut, const QString& message, AudioQueueRef* queue,
+                         std::atomic<bool>& running) {
+    if (errorOut)
+        *errorOut = message;
+    if (*queue) {
+        AudioQueueDispose(*queue, true);
+        *queue = nullptr;
+    }
+    running.store(false, std::memory_order_relaxed);
+    return false;
+}
+
+void resolveCurrentAudioDevice(const QString& deviceName, AudioQueueRef queue, OSStatus* statusOut,
+                               QString* currentUIDOut) {
+    if (!deviceName.isEmpty()) {
+        CFStringRef deviceUID = CFStringCreateWithCString(
+            kCFAllocatorDefault, deviceName.toUtf8().constData(), kCFStringEncodingUTF8);
+
+        *statusOut =
+            AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &deviceUID, sizeof(deviceUID));
+
+        CFRelease(deviceUID);
+
+        if (*statusOut != noErr)
+            return;
+        *currentUIDOut = deviceName;
+        return;
+    }
+
+    // Get the default input device UID
+    AudioDeviceID defaultInput = 0;
+    AudioObjectPropertyAddress propertyAddress = {
+        kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 dataSize = sizeof(defaultInput);
+    if (AudioObjectGetPropertyData(
+            kAudioObjectSystemObject, &propertyAddress, 0, nullptr, &dataSize, &defaultInput) == noErr) {
+        CFStringRef deviceUID = nullptr;
+        propertyAddress.mSelector = kAudioDevicePropertyDeviceUID;
+        dataSize = sizeof(deviceUID);
+        if (AudioObjectGetPropertyData(defaultInput, &propertyAddress, 0, nullptr, &dataSize, &deviceUID) ==
+                noErr &&
+            deviceUID) {
+            *currentUIDOut = QString::fromCFString(deviceUID);
+            CFRelease(deviceUID);
+        }
+    }
+}
+
+UInt32 audioDeviceChannelCount(AudioDeviceID deviceID, AudioObjectPropertyScope scope) {
+    AudioObjectPropertyAddress propertyAddress = {
+        kAudioDevicePropertyStreamConfiguration, scope, kAudioObjectPropertyElementMain};
+
+    UInt32 dataSize = 0;
+    if (AudioObjectGetPropertyDataSize(deviceID, &propertyAddress, 0, nullptr, &dataSize) != noErr)
+        return 0;
+
+    std::vector<UInt8> bufferListData(dataSize);
+    AudioBufferList* bufferList = reinterpret_cast<AudioBufferList*>(bufferListData.data());
+
+    if (AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, bufferList) != noErr)
+        return 0;
+
+    UInt32 channels = 0;
+    for (UInt32 i = 0; i < bufferList->mNumberBuffers; ++i) {
+        channels += bufferList->mBuffers[i].mNumberChannels;
+    }
+    return channels;
+}
+
+QString audioDeviceStringProperty(AudioDeviceID deviceID, AudioObjectPropertySelector selector,
+                                  const QString& fallback) {
+    AudioObjectPropertyAddress propertyAddress = {
+        selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+
+    CFStringRef cfString = nullptr;
+    UInt32 dataSize = sizeof(cfString);
+    if (AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, &cfString) == noErr &&
+        cfString) {
+        QString value = QString::fromCFString(cfString);
+        CFRelease(cfString);
+        return value;
+    }
+    return fallback;
+}
+
+void appendAudioDevicesForScope(QString* out, const std::vector<AudioDeviceID>& devices,
+                                AudioObjectPropertyScope scope, AudioDeviceID defaultDevice,
+                                const QString& label) {
+    for (AudioDeviceID deviceID : devices) {
+        const UInt32 channels = audioDeviceChannelCount(deviceID, scope);
+        if (channels == 0)
+            continue;
+
+        const QString name =
+            audioDeviceStringProperty(deviceID, kAudioDevicePropertyDeviceNameCFString, QStringLiteral("Unknown"));
+        const QString uid = audioDeviceStringProperty(deviceID, kAudioDevicePropertyDeviceUID, QString());
+        const bool isDefault = (deviceID == defaultDevice);
+
+        out->append(QStringLiteral("%1: %2%3\n").arg(label).arg(name).arg(isDefault ? "   [DEFAULT]" : ""));
+        out->append(QStringLiteral("  UID: %1\n").arg(uid));
+        out->append(QStringLiteral("  Channels: %1\n\n").arg(channels));
+    }
+}
+
+} // namespace
+
 AudioCapture::AudioCapture(const Options& options, QObject* parent)
     : QObject(parent), options_(options), currentDeviceUID_(options.deviceName), ballisticsL_(kMinVu),
       ballisticsR_(kMinVu) {}
@@ -58,52 +166,19 @@ bool AudioCapture::start(QString* errorOut) {
         &audioQueue_);
 
     if (status != noErr) {
-        if (errorOut) {
-            *errorOut = QStringLiteral("Failed to create audio input queue: %1").arg(status);
-        }
-        running_.store(false, std::memory_order_relaxed);
-        return false;
+        // Queue creation failed: nothing to dispose (matches original path).
+        AudioQueueRef noQueue = nullptr;
+        return failAudioQueueStart(errorOut, QStringLiteral("Failed to create audio input queue: %1").arg(status),
+                                   &noQueue, running_);
     }
 
     // If a specific device is requested or if we want system output (loopback)
     // Note: macOS system audio loopback requires special handling or third-party extensions
-    if (!options_.deviceName.isEmpty()) {
-        CFStringRef deviceUID = CFStringCreateWithCString(
-            kCFAllocatorDefault, options_.deviceName.toUtf8().constData(), kCFStringEncodingUTF8);
-
-        status = AudioQueueSetProperty(audioQueue_, kAudioQueueProperty_CurrentDevice, &deviceUID, sizeof(deviceUID));
-
-        CFRelease(deviceUID);
-
-        if (status != noErr) {
-            if (errorOut) {
-                *errorOut = QStringLiteral("Failed to set audio device: %1").arg(status);
-            }
-            AudioQueueDispose(audioQueue_, true);
-            audioQueue_ = nullptr;
-            running_.store(false, std::memory_order_relaxed);
-            return false;
-        }
-        currentDeviceUID_ = options_.deviceName;
-    } else {
-        // Get the default input device UID
-        AudioDeviceID defaultInput = 0;
-        AudioObjectPropertyAddress propertyAddress = {
-            kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-        UInt32 dataSize = sizeof(defaultInput);
-        if (AudioObjectGetPropertyData(
-                kAudioObjectSystemObject, &propertyAddress, 0, nullptr, &dataSize, &defaultInput) == noErr) {
-            CFStringRef deviceUID = nullptr;
-            propertyAddress.mSelector = kAudioDevicePropertyDeviceUID;
-            dataSize = sizeof(deviceUID);
-            if (AudioObjectGetPropertyData(defaultInput, &propertyAddress, 0, nullptr, &dataSize, &deviceUID) ==
-                    noErr &&
-                deviceUID) {
-                currentDeviceUID_ = QString::fromCFString(deviceUID);
-                CFRelease(deviceUID);
-            }
-        }
-    }
+    OSStatus deviceStatus = noErr;
+    resolveCurrentAudioDevice(options_.deviceName, audioQueue_, &deviceStatus, &currentDeviceUID_);
+    if (deviceStatus != noErr)
+        return failAudioQueueStart(errorOut, QStringLiteral("Failed to set audio device: %1").arg(deviceStatus),
+                                   &audioQueue_, running_);
 
     // Allocate and enqueue buffers
     UInt32 bufferSize = options_.framesPerBuffer * format.mBytesPerFrame;
@@ -111,39 +186,21 @@ bool AudioCapture::start(QString* errorOut) {
     for (int i = 0; i < kNumBuffers; ++i) {
         status =
             AudioQueueAllocateBuffer(audioQueue_, bufferSize, reinterpret_cast<AudioQueueBufferRef*>(&buffers_[i]));
-        if (status != noErr) {
-            if (errorOut) {
-                *errorOut = QStringLiteral("Failed to allocate audio buffer: %1").arg(status);
-            }
-            AudioQueueDispose(audioQueue_, true);
-            audioQueue_ = nullptr;
-            running_.store(false, std::memory_order_relaxed);
-            return false;
-        }
+        if (status != noErr)
+            return failAudioQueueStart(errorOut, QStringLiteral("Failed to allocate audio buffer: %1").arg(status),
+                                       &audioQueue_, running_);
 
         status = AudioQueueEnqueueBuffer(audioQueue_, reinterpret_cast<AudioQueueBufferRef>(buffers_[i]), 0, nullptr);
-        if (status != noErr) {
-            if (errorOut) {
-                *errorOut = QStringLiteral("Failed to enqueue audio buffer: %1").arg(status);
-            }
-            AudioQueueDispose(audioQueue_, true);
-            audioQueue_ = nullptr;
-            running_.store(false, std::memory_order_relaxed);
-            return false;
-        }
+        if (status != noErr)
+            return failAudioQueueStart(errorOut, QStringLiteral("Failed to enqueue audio buffer: %1").arg(status),
+                                       &audioQueue_, running_);
     }
 
     // Start the queue
     status = AudioQueueStart(audioQueue_, nullptr);
-    if (status != noErr) {
-        if (errorOut) {
-            *errorOut = QStringLiteral("Failed to start audio queue: %1").arg(status);
-        }
-        AudioQueueDispose(audioQueue_, true);
-        audioQueue_ = nullptr;
-        running_.store(false, std::memory_order_relaxed);
-        return false;
-    }
+    if (status != noErr)
+        return failAudioQueueStart(errorOut, QStringLiteral("Failed to start audio queue: %1").arg(status),
+                                   &audioQueue_, running_);
 
     if (errorOut) {
         *errorOut = QString();
@@ -205,6 +262,11 @@ void AudioCapture::setReferenceDbfs(double value) {
     options_.referenceDbfsOverride = true;
 }
 
+void AudioCapture::setBallisticsMobility(float mobilityPos, float mobilityNeg) {
+    mobilityPos_.store(mobilityPos, std::memory_order_relaxed);
+    mobilityNeg_.store(mobilityNeg, std::memory_order_relaxed);
+}
+
 float AudioCapture::leftVuDb() const { return leftVuDb_.load(std::memory_order_relaxed); }
 
 float AudioCapture::rightVuDb() const { return rightVuDb_.load(std::memory_order_relaxed); }
@@ -239,58 +301,20 @@ QList<AudioCapture::DeviceInfo> AudioCapture::enumerateInputDevices() {
     AudioObjectGetPropertyData(kAudioObjectSystemObject, &propertyAddress, 0, nullptr, &dataSize, &defaultInput);
 
     for (AudioDeviceID deviceID : devices) {
-        // Check if device has input channels
-        propertyAddress.mSelector = kAudioDevicePropertyStreamConfiguration;
-        propertyAddress.mScope = kAudioDevicePropertyScopeInput;
-
-        dataSize = 0;
-        status = AudioObjectGetPropertyDataSize(deviceID, &propertyAddress, 0, nullptr, &dataSize);
-        if (status != noErr)
+        const UInt32 inputChannels =
+            audioDeviceChannelCount(deviceID, kAudioDevicePropertyScopeInput);
+        if (inputChannels == 0)
             continue;
 
-        std::vector<UInt8> bufferListData(dataSize);
-        AudioBufferList* bufferList = reinterpret_cast<AudioBufferList*>(bufferListData.data());
+        DeviceInfo info;
+        info.channels = static_cast<int>(inputChannels);
+        info.isInput = true;
+        info.isDefault = (deviceID == defaultInput);
+        info.name =
+            audioDeviceStringProperty(deviceID, kAudioDevicePropertyDeviceNameCFString, QStringLiteral("Unknown Device"));
+        info.uid = audioDeviceStringProperty(deviceID, kAudioDevicePropertyDeviceUID, QString());
 
-        status = AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, bufferList);
-        if (status != noErr)
-            continue;
-
-        UInt32 inputChannels = 0;
-        for (UInt32 i = 0; i < bufferList->mNumberBuffers; ++i) {
-            inputChannels += bufferList->mBuffers[i].mNumberChannels;
-        }
-
-        if (inputChannels > 0) {
-            DeviceInfo info;
-            info.channels = static_cast<int>(inputChannels);
-            info.isInput = true;
-            info.isDefault = (deviceID == defaultInput);
-
-            // Get device name
-            CFStringRef deviceName = nullptr;
-            propertyAddress.mSelector = kAudioDevicePropertyDeviceNameCFString;
-            propertyAddress.mScope = kAudioObjectPropertyScopeGlobal;
-            dataSize = sizeof(deviceName);
-            if (AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, &deviceName) == noErr &&
-                deviceName) {
-                info.name = QString::fromCFString(deviceName);
-                CFRelease(deviceName);
-            } else {
-                info.name = "Unknown Device";
-            }
-
-            // Get device UID
-            CFStringRef deviceUID = nullptr;
-            propertyAddress.mSelector = kAudioDevicePropertyDeviceUID;
-            dataSize = sizeof(deviceUID);
-            if (AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, &deviceUID) == noErr &&
-                deviceUID) {
-                info.uid = QString::fromCFString(deviceUID);
-                CFRelease(deviceUID);
-            }
-
-            result.append(info);
-        }
+        result.append(info);
     }
 
     return result;
@@ -333,110 +357,11 @@ QString AudioCapture::listDevicesString() {
     AudioObjectGetPropertyData(kAudioObjectSystemObject, &propertyAddress, 0, nullptr, &dataSize, &defaultOutput);
 
     out += "=== Input Devices ===\n";
-
-    for (AudioDeviceID deviceID : devices) {
-        // Check if device has input channels
-        propertyAddress.mSelector = kAudioDevicePropertyStreamConfiguration;
-        propertyAddress.mScope = kAudioDevicePropertyScopeInput;
-
-        dataSize = 0;
-        status = AudioObjectGetPropertyDataSize(deviceID, &propertyAddress, 0, nullptr, &dataSize);
-        if (status != noErr)
-            continue;
-
-        std::vector<UInt8> bufferListData(dataSize);
-        AudioBufferList* bufferList = reinterpret_cast<AudioBufferList*>(bufferListData.data());
-
-        status = AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, bufferList);
-        if (status != noErr)
-            continue;
-
-        UInt32 inputChannels = 0;
-        for (UInt32 i = 0; i < bufferList->mNumberBuffers; ++i) {
-            inputChannels += bufferList->mBuffers[i].mNumberChannels;
-        }
-
-        if (inputChannels > 0) {
-            // Get device name
-            CFStringRef deviceName = nullptr;
-            propertyAddress.mSelector = kAudioDevicePropertyDeviceNameCFString;
-            propertyAddress.mScope = kAudioObjectPropertyScopeGlobal;
-            dataSize = sizeof(deviceName);
-            AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, &deviceName);
-
-            // Get device UID
-            CFStringRef deviceUID = nullptr;
-            propertyAddress.mSelector = kAudioDevicePropertyDeviceUID;
-            dataSize = sizeof(deviceUID);
-            AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, &deviceUID);
-
-            QString name = deviceName ? QString::fromCFString(deviceName) : "Unknown";
-            QString uid = deviceUID ? QString::fromCFString(deviceUID) : "";
-            bool isDefault = (deviceID == defaultInput);
-
-            out += QString("Input: %1%2\n").arg(name).arg(isDefault ? "   [DEFAULT]" : "");
-            out += QString("  UID: %1\n").arg(uid);
-            out += QString("  Channels: %1\n\n").arg(inputChannels);
-
-            if (deviceName)
-                CFRelease(deviceName);
-            if (deviceUID)
-                CFRelease(deviceUID);
-        }
-    }
+    appendAudioDevicesForScope(&out, devices, kAudioDevicePropertyScopeInput, defaultInput, QStringLiteral("Input"));
 
     out += "=== Output Devices ===\n";
-
-    for (AudioDeviceID deviceID : devices) {
-        // Check if device has output channels
-        propertyAddress.mSelector = kAudioDevicePropertyStreamConfiguration;
-        propertyAddress.mScope = kAudioDevicePropertyScopeOutput;
-
-        dataSize = 0;
-        status = AudioObjectGetPropertyDataSize(deviceID, &propertyAddress, 0, nullptr, &dataSize);
-        if (status != noErr)
-            continue;
-
-        std::vector<UInt8> bufferListData(dataSize);
-        AudioBufferList* bufferList = reinterpret_cast<AudioBufferList*>(bufferListData.data());
-
-        status = AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, bufferList);
-        if (status != noErr)
-            continue;
-
-        UInt32 outputChannels = 0;
-        for (UInt32 i = 0; i < bufferList->mNumberBuffers; ++i) {
-            outputChannels += bufferList->mBuffers[i].mNumberChannels;
-        }
-
-        if (outputChannels > 0) {
-            // Get device name
-            CFStringRef deviceName = nullptr;
-            propertyAddress.mSelector = kAudioDevicePropertyDeviceNameCFString;
-            propertyAddress.mScope = kAudioObjectPropertyScopeGlobal;
-            dataSize = sizeof(deviceName);
-            AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, &deviceName);
-
-            // Get device UID
-            CFStringRef deviceUID = nullptr;
-            propertyAddress.mSelector = kAudioDevicePropertyDeviceUID;
-            dataSize = sizeof(deviceUID);
-            AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, &deviceUID);
-
-            QString name = deviceName ? QString::fromCFString(deviceName) : "Unknown";
-            QString uid = deviceUID ? QString::fromCFString(deviceUID) : "";
-            bool isDefault = (deviceID == defaultOutput);
-
-            out += QString("Output: %1%2\n").arg(name).arg(isDefault ? "   [DEFAULT]" : "");
-            out += QString("  UID: %1\n").arg(uid);
-            out += QString("  Channels: %1\n\n").arg(outputChannels);
-
-            if (deviceName)
-                CFRelease(deviceName);
-            if (deviceUID)
-                CFRelease(deviceUID);
-        }
-    }
+    appendAudioDevicesForScope(&out, devices, kAudioDevicePropertyScopeOutput, defaultOutput,
+                               QStringLiteral("Output"));
 
     out += "\nUsage:\n";
     out += "  --device-type 0   Use system output (requires loopback driver like BlackHole)\n";
@@ -493,6 +418,10 @@ void AudioCapture::processAudioBuffer(const float* data, unsigned int frames, un
 
     float vuL = kMinVu;
     float vuR = kMinVu;
+    const float mobilityPos = mobilityPos_.load(std::memory_order_relaxed);
+    const float mobilityNeg = mobilityNeg_.load(std::memory_order_relaxed);
+    ballisticsL_.setMobility(mobilityPos, mobilityNeg);
+    ballisticsR_.setMobility(mobilityPos, mobilityNeg);
     processInterleavedFloatAudioToVuDb(data,
                                         frames,
                                         channels,

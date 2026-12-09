@@ -8,6 +8,7 @@
 #include "SkinManager.h"
 
 class StereoVUMeterWidget;
+class QSettings;
 class QCloseEvent;
 class QMenu;
 class QAction;
@@ -44,6 +45,7 @@ class MainWindow final : public QMainWindow {
     void applySkinSelection(const QString& skinId);
     void saveAppearanceSettings();
     void saveWindowGeometry();
+    void restoreWindowGeometry(QSettings& settings);
     void restoreAppearanceSettings();
 
     AudioCapture audio_;

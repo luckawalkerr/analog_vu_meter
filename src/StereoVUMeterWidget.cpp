@@ -334,8 +334,9 @@ void StereoVUMeterWidget::drawMeterImageOnly(QPainter& p,
 }
 
 static bool isMajorTick(float v) {
-    return v == -20.0f || v == -10.0f || v == -7.0f || v == -5.0f || v == -3.0f || v == -2.0f ||
-           v == -1.0f || v == 0.0f || v == 1.0f || v == 2.0f || v == 3.0f;
+    static constexpr float kMajorTicks[] = {-20.0f, -10.0f, -7.0f, -5.0f, -3.0f, -2.0f,
+                                            -1.0f,  0.0f,  1.0f, 2.0f,  3.0f};
+    return std::find(std::begin(kMajorTicks), std::end(kMajorTicks), v) != std::end(kMajorTicks);
 }
 
 void StereoVUMeterWidget::drawBackground(QPainter& p, const QRectF& rect, const QRectF& face,

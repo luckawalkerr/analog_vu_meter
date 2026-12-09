@@ -6,6 +6,51 @@
 #include "AudioCapture.h"
 #include "MainWindow.h"
 
+namespace {
+
+AudioCapture::Options optionsFromParser(const QCommandLineParser& parser,
+                                        const QCommandLineOption& deviceOpt,
+                                        const QCommandLineOption& deviceNameOpt,
+                                        const QCommandLineOption& deviceTypeOpt,
+                                        const QCommandLineOption& refOpt) {
+    AudioCapture::Options options;
+
+    // Legacy device index (unused but kept for compatibility)
+    if (parser.isSet(deviceOpt)) {
+        bool ok = false;
+        const int idx = parser.value(deviceOpt).toInt(&ok);
+        if (ok) {
+            options.deviceIndex = idx;
+        }
+    }
+
+    // Device name/UID
+    if (parser.isSet(deviceNameOpt)) {
+        options.deviceName = parser.value(deviceNameOpt);
+    }
+
+    if (parser.isSet(deviceTypeOpt)) {
+        bool ok = false;
+        const int type = parser.value(deviceTypeOpt).toInt(&ok);
+        if (ok) {
+            options.deviceType = type;
+        }
+    }
+
+    if (parser.isSet(refOpt)) {
+        bool ok = false;
+        const double ref = parser.value(refOpt).toDouble(&ok);
+        if (ok) {
+            options.referenceDbfs = ref;
+            options.referenceDbfsOverride = true;
+        }
+    }
+
+    return options;
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QCoreApplication::setApplicationName("AnalogVUMeterQt");
@@ -44,38 +89,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    AudioCapture::Options options;
-
-    // Legacy device index (unused but kept for compatibility)
-    if (parser.isSet(deviceOpt)) {
-        bool ok = false;
-        const int idx = parser.value(deviceOpt).toInt(&ok);
-        if (ok) {
-            options.deviceIndex = idx;
-        }
-    }
-
-    // Device name/UID
-    if (parser.isSet(deviceNameOpt)) {
-        options.deviceName = parser.value(deviceNameOpt);
-    }
-
-    if (parser.isSet(deviceTypeOpt)) {
-        bool ok = false;
-        const int type = parser.value(deviceTypeOpt).toInt(&ok);
-        if (ok) {
-            options.deviceType = type;
-        }
-    }
-
-    if (parser.isSet(refOpt)) {
-        bool ok = false;
-        const double ref = parser.value(refOpt).toDouble(&ok);
-        if (ok) {
-            options.referenceDbfs = ref;
-            options.referenceDbfsOverride = true;
-        }
-    }
+    const AudioCapture::Options options =
+        optionsFromParser(parser, deviceOpt, deviceNameOpt, deviceTypeOpt, refOpt);
 
     MainWindow w(options);
     w.show();

@@ -1,25 +1,34 @@
+
 #include "VUBallistics.h"
 
 #include <algorithm>
 #include <cmath>
 
 VUBallistics::VUBallistics(float initialDb) 
-    : value_(initialDb), velocity_(0.0f), naturalFreq_(2.00f), dampingRatio_(0.81f) {}
+    : value_(initialDb), velocity_(0.0f) {}
 
 void VUBallistics::reset(float valueDb) {
     value_ = valueDb;
     velocity_ = 0.0f;
 }
 
+void VUBallistics::setMobility(float mobilityPos, float mobilityNeg) {
+    const float mPos = std::clamp(mobilityPos, 0.01f, 1.0f);
+    const float mNeg = std::clamp(mobilityNeg, 0.01f, 1.0f);
 
-// Em VUBallistics.cpp
+    freqPos_ = std::clamp(2.00f * std::sqrt(mPos / 0.10f), 0.8f, 6.0f);
+    freqNeg_ = std::clamp(1.85f * std::sqrt(mNeg / 0.05f), 0.7f, 5.5f);
+
+    dampPos_ = std::clamp(0.81f - 0.08f * std::log10(mPos / 0.10f), 0.65f, 1.05f);
+    dampNeg_ = std::clamp(0.92f - 0.06f * std::log10(mNeg / 0.05f), 0.75f, 1.15f);
+}
 
 float VUBallistics::process(float targetDb, float dtSeconds, float minVu) {
     dtSeconds = std::max(0.000001f, dtSeconds);
 
     const bool isFalling = (targetDb < value_);
-    const float freq = isFalling ? 1.85f : naturalFreq_;
-    const float damp = isFalling ? 0.92f : dampingRatio_;
+    const float freq = isFalling ? freqNeg_ : freqPos_;
+    const float damp = isFalling ? dampNeg_ : dampPos_;
 
     const float omega = 2.0f * 3.14159265358979323846f * freq;
     const float omegaSq = omega * omega;
@@ -34,7 +43,6 @@ float VUBallistics::process(float targetDb, float dtSeconds, float minVu) {
         value_ += velocity_ * stepDt;
     }
 
-    // Batente físico dinâmico usando o minVu da skin atual
     if (value_ <= minVu && velocity_ < 0.0f) {
         value_ = minVu;
         velocity_ = 0.0f;
