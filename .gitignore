@@ -9,6 +9,14 @@
 !src/
 !src/**
 
+# Prova formal (CBMC/TLA+) rastreada; saidas geradas ficam de fora.
+!tests/
+!tests/formal/
+!tests/formal/**
+tests/formal/states/
+tests/formal/tla/states/
+tests/formal/tla/*_TTrace_*
+
 !resources.qrc
 !resources/
 !resources/**

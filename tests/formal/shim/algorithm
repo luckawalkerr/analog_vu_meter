@@ -1,0 +1,23 @@
+#pragma once
+// Shim para o parser C++ do CBMC (6.11 nao passa pelos headers do
+// libstdc++ 16). Semantica identica a do C++ para os usos do projeto:
+// clamp com NaN retorna v (comparacoes falsas), igual ao std::clamp real.
+
+namespace std {
+inline float min(float a, float b) { return b < a ? b : a; }
+inline double min(double a, double b) { return b < a ? b : a; }
+inline int min(int a, int b) { return b < a ? b : a; }
+inline unsigned min(unsigned a, unsigned b) { return b < a ? b : a; }
+
+inline float max(float a, float b) { return a < b ? b : a; }
+inline double max(double a, double b) { return a < b ? b : a; }
+inline int max(int a, int b) { return a < b ? b : a; }
+inline unsigned max(unsigned a, unsigned b) { return a < b ? b : a; }
+
+inline float clamp(float v, float lo, float hi) {
+    return (v < lo) ? lo : ((hi < v) ? hi : v);
+}
+inline double clamp(double v, double lo, double hi) {
+    return (v < lo) ? lo : ((hi < v) ? hi : v);
+}
+}

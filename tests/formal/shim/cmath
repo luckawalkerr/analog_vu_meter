@@ -1,0 +1,37 @@
+#pragma once
+// Shim para o parser C++ do CBMC (6.11 nao passa pelos headers do
+// libstdc++ 16). Apenas as funcoes usadas por VUBallistics/VuAudioDsp.
+// As versoes C sao ligadas nos modelos builtin do CBMC (sqrtf, expf...).
+
+extern "C" {
+float sqrtf(float);
+float expf(float);
+float log10f(float);
+float ceilf(float);
+float fabsf(float);
+double sqrt(double);
+double exp(double);
+double log10(double);
+double ceil(double);
+double fabs(double);
+}
+
+namespace std {
+inline float sqrt(float x) { return sqrtf(x); }
+inline double sqrt(double x) { return ::sqrt(x); }
+inline float exp(float x) { return expf(x); }
+inline double exp(double x) { return ::exp(x); }
+inline float log10(float x) { return log10f(x); }
+inline double log10(double x) { return ::log10(x); }
+inline float ceil(float x) { return ceilf(x); }
+inline double ceil(double x) { return ::ceil(x); }
+inline float fabs(float x) { return fabsf(x); }
+inline double fabs(double x) { return ::fabs(x); }
+// Comparacao com FLT_MAX cobre NaN (falso nos dois lados) e +/-inf.
+inline bool isfinite(float x) {
+    return (x >= -3.4028234663852886e+38f) && (x <= 3.4028234663852886e+38f);
+}
+inline bool isfinite(double x) {
+    return (x >= -1.7976931348623157e+308) && (x <= 1.7976931348623157e+308);
+}
+}
