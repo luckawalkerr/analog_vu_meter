@@ -37,6 +37,11 @@ class StereoVUMeterWidget final : public QWidget {
                         const VUMeterScaleTable& leftScale,
                         const VUMeterScaleTable& rightScale);
 
+    // Altura/largura do widget para as quais o conteúdo preenche a área
+    // interna sem faixas (mesma geometria usada em paintEvent).
+    qreal preferredHeightForWidth(qreal width) const;
+    qreal preferredWidthForHeight(qreal height) const;
+
   protected:
     void paintEvent(QPaintEvent* event) override;
 
@@ -59,6 +64,9 @@ class StereoVUMeterWidget final : public QWidget {
         int skinGen = -1;
         bool valid = false;
     };
+    qreal contentAspect() const;
+    qreal outerPadForWidth(qreal width) const;
+    qreal meterGapForInnerWidth(qreal innerWidth) const;
     void computeSkinRects(QRectF* leftRect, QRectF* rightRect) const;
     void ensureSkinCache(SkinRenderCache* cache, const VUMeterSkin& skin, const QRectF& targetRect);
     void drawMeterImageOnly(QPainter& p,

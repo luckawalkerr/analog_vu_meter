@@ -28,6 +28,7 @@ struct pa_source_info;
 struct pa_server_info;
 struct pa_time_event;
 struct timeval;
+#include <pulse/def.h>
 #endif
 
 class AudioCapture final : public QObject {
@@ -81,8 +82,16 @@ class AudioCapture final : public QObject {
     void setVuRange(float minVu, float maxVu);
     void setBallisticsMobility(float mobilityPos, float mobilityNeg);
 
-    float leftVuDb() const;
-    float rightVuDb() const;
+    // Alvo do VU calculado no thread de áudio (sem a mola). A mola roda no
+    // timer da GUI para a animação não depender do quantum/latência.
+    float targetLeftVuDb() const;
+    float targetRightVuDb() const;
+    // True uma vez quando o medidor acorda/reseta: a GUI deve resetar a mola.
+    bool consumeVuReset();
+    float minVu() const;
+    float maxVu() const;
+    float ballisticsMobilityPos() const;
+    float ballisticsMobilityNeg() const;
 
     // Get list of available input devices (for UI)
     static QList<DeviceInfo> enumerateInputDevices();
@@ -111,6 +120,10 @@ class AudioCapture final : public QObject {
     static void server_info_callback(pa_context* c, const pa_server_info* info, void* userdata);
     static void sink_info_callback(pa_context* c, const pa_sink_info* si, int is_last, void* userdata);
     static void source_info_callback(pa_context* c, const pa_source_info* si, int is_last, void* userdata);
+    static void subscription_callback(pa_context* c, pa_subscription_event_type_t t, uint32_t idx,
+                                      void* userdata);
+    static void sink_state_callback(pa_context* c, const pa_sink_info* si, int is_last, void* userdata);
+    static void source_state_callback(pa_context* c, const pa_source_info* si, int is_last, void* userdata);
     static void stream_state_callback(pa_stream* s, void* userdata);
     static void stream_read_callback(pa_stream* s, size_t length, void* userdata);
 
@@ -133,8 +146,9 @@ class AudioCapture final : public QObject {
     // flips to failed, read by switchDevice after it observes that flip.
     QString lastErrorMessage_;
 
-    std::atomic<float> leftVuDb_{-22.0f};
-    std::atomic<float> rightVuDb_{-22.0f};
+    std::atomic<float> targetLeftVuDb_{-22.0f};
+    std::atomic<float> targetRightVuDb_{-22.0f};
+    std::atomic<bool> vuResetRequested_{false};
 
     // Active skin's scale limits (see setVuRange). Atomic: written by the
     // UI thread on skin change, read on the PulseAudio callback thread.
@@ -144,6 +158,7 @@ class AudioCapture final : public QObject {
     std::atomic<float> mobilityNeg_{0.05f};
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> vuChanged_{false};
 
 #if defined(__APPLE__)
     AudioQueueRef audioQueue_ = nullptr;
@@ -175,8 +190,13 @@ class AudioCapture final : public QObject {
     std::atomic<qint64> lastCallbackMs_{0};
     pa_time_event* idleEvent_ = nullptr;
     std::vector<float> silenceBuffer_;
+    // Estado do dispositivo alvo (PA mainloop thread). O watchdog só pode
+    // alimentar silêncio quando o alvo não está RUNNING: quantum grande
+    // entrega áudio em rajadas separadas por mais de 50 ms, e sem isso o
+    // watchdog confunde a pausa entre rajadas com sink suspenso.
+    uint32_t targetIndex_ = static_cast<uint32_t>(-1);
+    bool targetIsSink_ = true;
+    std::atomic<bool> targetRunning_{false};
 #endif
 
-    VUBallistics ballisticsL_;
-    VUBallistics ballisticsR_;
 };

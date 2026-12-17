@@ -223,17 +223,59 @@ void StereoVUMeterWidget::paintEvent(QPaintEvent*) {
     }
 }
 
+qreal StereoVUMeterWidget::contentAspect() const {
+    if (style_ == VUMeterStyle::Skin && !skin_.single.face.isNull()) {
+        return qreal(skin_.single.face.width()) / qreal(skin_.single.face.height());
+    }
+    return 1.75;
+}
+
+qreal StereoVUMeterWidget::outerPadForWidth(qreal width) const {
+    return std::max<qreal>(14.0, width * 0.02);
+}
+
+qreal StereoVUMeterWidget::meterGapForInnerWidth(qreal innerWidth) const {
+    if (style_ == VUMeterStyle::Skin && skin_.isStereo) {
+        return 0.0;
+    }
+    return std::max<qreal>(16.0, innerWidth * 0.03);
+}
+
+qreal StereoVUMeterWidget::preferredHeightForWidth(qreal width) const {
+    if (width <= 0.0) {
+        return 0.0;
+    }
+    const qreal pad = outerPadForWidth(width);
+    const qreal innerWidth = std::max<qreal>(0.0, width - 2.0 * pad);
+    const qreal meterW = std::max<qreal>(0.0, (innerWidth - meterGapForInnerWidth(innerWidth)) / 2.0);
+    return meterW / contentAspect() + 2.0 * pad;
+}
+
+qreal StereoVUMeterWidget::preferredWidthForHeight(qreal height) const {
+    if (height <= 0.0) {
+        return 0.0;
+    }
+    const qreal aspect = contentAspect();
+    qreal width = std::max<qreal>(1.0, 2.0 * aspect * height);
+    for (int i = 0; i < 16; ++i) {
+        const qreal pad = outerPadForWidth(width);
+        const qreal innerWidth = std::max<qreal>(0.0, width - 2.0 * pad);
+        const qreal next =
+            2.0 * aspect * std::max<qreal>(0.0, height - 2.0 * pad) + 2.0 * pad + meterGapForInnerWidth(innerWidth);
+        if (std::fabs(next - width) < 0.01) {
+            return next;
+        }
+        width = next;
+    }
+    return width;
+}
+
 void StereoVUMeterWidget::computeSkinRects(QRectF* leftRect, QRectF* rightRect) const {
     const QRectF r = rect();
-    const qreal outerPad = std::max<qreal>(14.0, r.width() * 0.02);
+    const qreal outerPad = outerPadForWidth(r.width());
     const QRectF inner = r.adjusted(outerPad, outerPad, -outerPad, -outerPad);
-
-    qreal aspect = 1.75;
-    if (!skin_.single.face.isNull()) {
-        aspect = qreal(skin_.single.face.width()) / qreal(skin_.single.face.height());
-    }
-
-    const qreal gap = skin_.isStereo ? 0.0 : std::max<qreal>(16.0, inner.width() * 0.03);
+    const qreal aspect = contentAspect();
+    const qreal gap = meterGapForInnerWidth(inner.width());
 
     qreal meterW = (inner.width() - gap) / 2.0;
     qreal meterH = meterW / aspect;

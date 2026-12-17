@@ -47,9 +47,28 @@ class MainWindow final : public QMainWindow {
     void saveWindowGeometry();
     void restoreWindowGeometry(QSettings& settings);
     void restoreAppearanceSettings();
+    void updateMeterAnimation();
+    int menuBarHeight() const;
+    QSize lockedSizeForWidth(int windowWidth) const;
+    QSize lockedSizeForHeight(int windowHeight) const;
+    qreal sizeChangeCost(const QSize& a, const QSize& b) const;
+    bool aspectLockAllowed() const;
+    bool shouldKeepWidthOnResize(const QSize& oldSize, const QSize& newSize) const;
+    void enforceAspectRatio();
 
     AudioCapture audio_;
     StereoVUMeterWidget* meter_ = nullptr;
+
+    // A mola roda no timer da GUI (dt real), não no thread de áudio: a
+    // cadência visual fica independente do quantum/latência do PipeWire.
+    VUBallistics ballisticsL_{AudioCapture::kDefaultMinVu};
+    VUBallistics ballisticsR_{AudioCapture::kDefaultMinVu};
+    QElapsedTimer renderClock_;
+    qint64 lastRenderNs_ = 0;
+
+    // Trava de aspecto da janela ao conteúdo (arrasto e troca de skin).
+    bool aspectLockActive_ = false;
+    bool aspectResizeGuard_ = false;
 
     SkinManager skinManager_;
 

@@ -1,5 +1,8 @@
 #include "MainWindow.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include <QCloseEvent>
 #include <QFileDialog>
 #include <QGuiApplication>
@@ -72,11 +75,12 @@ MainWindow::MainWindow(const AudioCapture::Options& options, QWidget* parent)
     setCentralWidget(meter_);
 
     resize(820, 340);
-    setMinimumSize(680, 280);
 
     // Create the menu bar
     createMenuBar();
     restoreAppearanceSettings();
+    aspectLockActive_ = true;
+    enforceAspectRatio();
 
     // Audio failures used to be silent: errorOccurred was emitted but never
     // connected. Show them; dedup because a failed switchDevice already
@@ -101,8 +105,10 @@ MainWindow::MainWindow(const AudioCapture::Options& options, QWidget* parent)
     }
     auto* timer = new QTimer(this);
     timer->setTimerType(Qt::PreciseTimer);
-    timer->setInterval(16);
-    connect(timer, &QTimer::timeout, this, [this]() { meter_->setLevels(audio_.leftVuDb(), audio_.rightVuDb()); });
+    timer->setInterval(17);
+    renderClock_.start();
+    lastRenderNs_ = renderClock_.nsecsElapsed();
+    connect(timer, &QTimer::timeout, this, &MainWindow::updateMeterAnimation);
     timer->start();
 
     geomSaveTimer_ = new QTimer(this);
@@ -113,12 +119,42 @@ MainWindow::MainWindow(const AudioCapture::Options& options, QWidget* parent)
 
 MainWindow::~MainWindow() { audio_.stop(); }
 
+void MainWindow::updateMeterAnimation() {
+    const qint64 nowNs = renderClock_.nsecsElapsed();
+    float dt = static_cast<float>(nowNs - lastRenderNs_) / 1.0e9f;
+    lastRenderNs_ = nowNs;
+    // Mesma guarda de stall do DSP; ticks normais (~17 ms) não são cortados.
+    dt = std::min(std::max(dt, 0.000001f), 0.250f);
+
+    const float targetL = audio_.targetLeftVuDb();
+    const float targetR = audio_.targetRightVuDb();
+    const float minVu = audio_.minVu();
+    const float maxVu = audio_.maxVu();
+    const float mPos = audio_.ballisticsMobilityPos();
+    const float mNeg = audio_.ballisticsMobilityNeg();
+    ballisticsL_.setMobility(mPos, mNeg);
+    ballisticsR_.setMobility(mPos, mNeg);
+
+    float vuL = 0.0f;
+    float vuR = 0.0f;
+    if (audio_.consumeVuReset()) {
+        vuL = std::clamp(targetL, minVu, maxVu);
+        vuR = std::clamp(targetR, minVu, maxVu);
+        ballisticsL_.reset(vuL);
+        ballisticsR_.reset(vuR);
+    } else {
+        vuL = std::clamp(ballisticsL_.process(targetL, dt, minVu), minVu, maxVu);
+        vuR = std::clamp(ballisticsR_.process(targetR, dt, minVu), minVu, maxVu);
+    }
+    meter_->setLevels(vuL, vuR);
+}
+
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (geomSaveTimer_) {
         geomSaveTimer_->stop();
     }
     // Hyprland kill (super+Q) delivers close during surface teardown:
-    // size reads back clamped to minimum and state as maximized.
+    // size reads back clamped and state as maximized.
     // Never persist physically-impossible states over last good geometry.
     const bool teardownArtifact = isMinimized() || (isMaximized() && size() == minimumSize());
     if (!teardownArtifact) {
@@ -129,8 +165,77 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     QMainWindow::closeEvent(event);
 }
 
+int MainWindow::menuBarHeight() const {
+    const QMenuBar* bar = menuBar();
+    if (!bar || bar->isHidden()) {
+        return 0;
+    }
+    return bar->height() > 0 ? bar->height() : bar->sizeHint().height();
+}
+
+QSize MainWindow::lockedSizeForWidth(int windowWidth) const {
+    const int width = std::max(1, windowWidth);
+    const int menuH = menuBarHeight();
+    const int centralH = std::max(1, static_cast<int>(std::ceil(meter_->preferredHeightForWidth(width))));
+    return QSize(width, centralH + menuH);
+}
+
+QSize MainWindow::lockedSizeForHeight(int windowHeight) const {
+    const int height = std::max(1, windowHeight);
+    const int menuH = menuBarHeight();
+    const qreal centralH = std::max<qreal>(1.0, height - menuH);
+    const int width = std::max(1, static_cast<int>(std::ceil(meter_->preferredWidthForHeight(centralH))));
+    return QSize(width, height);
+}
+
+qreal MainWindow::sizeChangeCost(const QSize& a, const QSize& b) const {
+    const qreal bw = std::max(1, b.width());
+    const qreal bh = std::max(1, b.height());
+    return std::abs(a.width() - b.width()) / bw + std::abs(a.height() - b.height()) / bh;
+}
+
+bool MainWindow::aspectLockAllowed() const {
+    return aspectLockActive_ && !aspectResizeGuard_ && !isMaximized() && !isFullScreen() && !isMinimized();
+}
+
+bool MainWindow::shouldKeepWidthOnResize(const QSize& oldSize, const QSize& newSize) const {
+    if (!oldSize.isValid() || oldSize.width() <= 0 || oldSize.height() <= 0) {
+        return true;
+    }
+    const qreal relW = std::abs(newSize.width() - oldSize.width()) / qreal(oldSize.width());
+    const qreal relH = std::abs(newSize.height() - oldSize.height()) / qreal(oldSize.height());
+    return relW >= relH;
+}
+
+void MainWindow::enforceAspectRatio() {
+    if (!aspectLockAllowed()) {
+        return;
+    }
+    const QSize byWidth = lockedSizeForWidth(width());
+    const QSize byHeight = lockedSizeForHeight(height());
+    const QSize target =
+        sizeChangeCost(byWidth, size()) <= sizeChangeCost(byHeight, size()) ? byWidth : byHeight;
+    if (target == size()) {
+        return;
+    }
+    aspectResizeGuard_ = true;
+    resize(target);
+    aspectResizeGuard_ = false;
+}
+
 void MainWindow::resizeEvent(QResizeEvent* event) {
     QMainWindow::resizeEvent(event);
+    if (aspectLockAllowed()) {
+        const QSize newSize = event->size();
+        const QSize target = shouldKeepWidthOnResize(event->oldSize(), newSize)
+                                 ? lockedSizeForWidth(newSize.width())
+                                 : lockedSizeForHeight(newSize.height());
+        if (target != newSize) {
+            aspectResizeGuard_ = true;
+            resize(target);
+            aspectResizeGuard_ = false;
+        }
+    }
     // Debounced (not immediate): kills via terminal (Ctrl+C) never fire
     // closeEvent, and open/close animations emit transient sizes.
     // QSettings buffers in memory, flush cost is negligible.
@@ -393,6 +498,7 @@ void MainWindow::applySkinSelection(const QString& skinId) {
         meter_->clearSkin();
         meter_->setStyle(VUMeterStyle::Skin);
         applyVuRange(audio_, nullptr);
+        enforceAspectRatio();
         saveAppearanceSettings();
         return;
     }
@@ -407,6 +513,7 @@ void MainWindow::applySkinSelection(const QString& skinId) {
     meter_->setSkinPackage(loaded.package, loaded.singleScale, loaded.leftScale, loaded.rightScale);
     meter_->setStyle(VUMeterStyle::Skin);
     applyVuRange(audio_, &loaded.package);
+    enforceAspectRatio();
     saveAppearanceSettings();
 }
 
@@ -421,6 +528,7 @@ void MainWindow::onVectorStyleSelected(QAction* action) {
     meter_->clearSkin();
     meter_->setStyle(style);
     applyVuRange(audio_, nullptr);
+    enforceAspectRatio();
     saveAppearanceSettings();
 }
 
@@ -451,7 +559,7 @@ void MainWindow::restoreWindowGeometry(QSettings& settings) {
     const int savedW = settings.value(QStringLiteral("window/width"), 0).toInt();
     const int savedH = settings.value(QStringLiteral("window/height"), 0).toInt();
     const bool coherentMax = settings.value(QStringLiteral("window/maximized"), false).toBool() &&
-                             (savedW > minimumWidth() || savedH > minimumHeight());
+                             (savedW > 0 || savedH > 0);
     // On Wayland never rely on maximize: compositors (Hyprland
     // suppress-maximize rule) can swallow the request and the window
     // falls back to minimum size. Explicit resize always wins there.
@@ -459,7 +567,7 @@ void MainWindow::restoreWindowGeometry(QSettings& settings) {
         QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive);
     if (coherentMax && !isWayland) {
         showMaximized();
-    } else if (savedW >= minimumWidth() && savedH >= minimumHeight() && size() != QSize(savedW, savedH)) {
+    } else if (savedW > 0 && savedH > 0 && size() != QSize(savedW, savedH)) {
         resize(savedW, savedH);
     }
 }
@@ -538,6 +646,7 @@ void MainWindow::importSkin() {
     meter_->setSkinPackage(loaded.package, loaded.singleScale, loaded.leftScale, loaded.rightScale);
     meter_->setStyle(VUMeterStyle::Skin);
     applyVuRange(audio_, &loaded.package);
+    enforceAspectRatio();
     saveAppearanceSettings();
 #endif
 }

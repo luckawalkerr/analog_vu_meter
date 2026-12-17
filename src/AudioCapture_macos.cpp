@@ -121,8 +121,7 @@ void appendAudioDevicesForScope(QString* out, const std::vector<AudioDeviceID>& 
 } // namespace
 
 AudioCapture::AudioCapture(const Options& options, QObject* parent)
-    : QObject(parent), options_(options), currentDeviceUID_(options.deviceName), ballisticsL_(kMinVu),
-      ballisticsR_(kMinVu) {}
+    : QObject(parent), options_(options), currentDeviceUID_(options.deviceName) {}
 
 AudioCapture::~AudioCapture() { stop(); }
 
@@ -228,16 +227,15 @@ bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
     // Stop current capture
     stop();
 
-    // Reset ballistics and smoothed values
+    // Reset smoothed values and target; the GUI resets its spring.
     rmsL_smooth_ = 0.0f;
     rmsR_smooth_ = 0.0f;
     prevL_ = 0.0f;
     prevR_ = 0.0f;
     meterAwake_ = false;
-    ballisticsL_.reset(kMinVu);
-    ballisticsR_.reset(kMinVu);
-    leftVuDb_.store(kMinVu, std::memory_order_relaxed);
-    rightVuDb_.store(kMinVu, std::memory_order_relaxed);
+    targetLeftVuDb_.store(kMinVu, std::memory_order_relaxed);
+    targetRightVuDb_.store(kMinVu, std::memory_order_relaxed);
+    vuResetRequested_.store(true, std::memory_order_release);
 
     // Update options with new device
     options_.deviceName = deviceUID;
@@ -267,9 +265,21 @@ void AudioCapture::setBallisticsMobility(float mobilityPos, float mobilityNeg) {
     mobilityNeg_.store(mobilityNeg, std::memory_order_relaxed);
 }
 
-float AudioCapture::leftVuDb() const { return leftVuDb_.load(std::memory_order_relaxed); }
+float AudioCapture::targetLeftVuDb() const { return targetLeftVuDb_.load(std::memory_order_relaxed); }
 
-float AudioCapture::rightVuDb() const { return rightVuDb_.load(std::memory_order_relaxed); }
+float AudioCapture::targetRightVuDb() const { return targetRightVuDb_.load(std::memory_order_relaxed); }
+
+bool AudioCapture::consumeVuReset() {
+    return vuResetRequested_.exchange(false, std::memory_order_acq_rel);
+}
+
+float AudioCapture::minVu() const { return minVu_.load(std::memory_order_relaxed); }
+
+float AudioCapture::maxVu() const { return maxVu_.load(std::memory_order_relaxed); }
+
+float AudioCapture::ballisticsMobilityPos() const { return mobilityPos_.load(std::memory_order_relaxed); }
+
+float AudioCapture::ballisticsMobilityNeg() const { return mobilityNeg_.load(std::memory_order_relaxed); }
 
 QList<AudioCapture::DeviceInfo> AudioCapture::enumerateInputDevices() {
     QList<DeviceInfo> result;
@@ -410,39 +420,33 @@ void AudioCapture::processAudioBuffer(const float* data, unsigned int frames, un
     ref.deviceType = options_.deviceType;
 
     VuAudioDspState dspState;
-    dspState.prevL = prevL_;
-    dspState.prevR = prevR_;
     dspState.rmsL_smooth = rmsL_smooth_;
     dspState.rmsR_smooth = rmsR_smooth_;
     dspState.meterAwake = meterAwake_;
 
-    float vuL = kMinVu;
-    float vuR = kMinVu;
-    const float mobilityPos = mobilityPos_.load(std::memory_order_relaxed);
-    const float mobilityNeg = mobilityNeg_.load(std::memory_order_relaxed);
-    ballisticsL_.setMobility(mobilityPos, mobilityNeg);
-    ballisticsR_.setMobility(mobilityPos, mobilityNeg);
-    processInterleavedFloatAudioToVuDb(data,
-                                        frames,
-                                        channels,
-                                        sampleRate,
-                                        ref,
-                                        ballisticsL_,
-                                        ballisticsR_,
-                                        dspState,
-                                        kMinVu,
-                                        kMaxVu,
-                                        vuL,
-                                        vuR);
+    float targetL = kMinVu;
+    float targetR = kMinVu;
+    bool wokeUp = false;
+    processInterleavedFloatAudioToTargets(data,
+                                          frames,
+                                          channels,
+                                          sampleRate,
+                                          ref,
+                                          dspState,
+                                          kMinVu,
+                                          kMaxVu,
+                                          targetL,
+                                          targetR,
+                                          wokeUp);
 
-    prevL_ = dspState.prevL;
-    prevR_ = dspState.prevR;
     rmsL_smooth_ = dspState.rmsL_smooth;
     rmsR_smooth_ = dspState.rmsR_smooth;
     meterAwake_ = dspState.meterAwake;
 
-    leftVuDb_.store(vuL, std::memory_order_relaxed);
-    rightVuDb_.store(vuR, std::memory_order_relaxed);
+    targetLeftVuDb_.store(targetL, std::memory_order_relaxed);
+    targetRightVuDb_.store(targetR, std::memory_order_relaxed);
+    if (wokeUp)
+        vuResetRequested_.store(true, std::memory_order_release);
 }
 
 #endif // __APPLE__

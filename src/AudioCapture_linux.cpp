@@ -176,8 +176,7 @@ pa_usec_t nextIdleTickRt() {
 } // namespace
 
 AudioCapture::AudioCapture(const Options& options, QObject* parent)
-    : QObject(parent), options_(options), currentDeviceUID_(options.deviceName), ballisticsL_(kDefaultMinVu),
-      ballisticsR_(kDefaultMinVu) {}
+    : QObject(parent), options_(options), currentDeviceUID_(options.deviceName) {}
 
 AudioCapture::~AudioCapture() { stop(); }
 
@@ -309,6 +308,12 @@ void AudioCapture::idle_timeout_callback(pa_mainloop_api* api, pa_time_event* e,
         return;
     }
 
+    // Dispositivo RUNNING = áudio vivo, mesmo que chegue em rajadas
+    // (quantum grande). O read callback é quem manda na agulha.
+    if (self->targetRunning_.load(std::memory_order_relaxed)) {
+        return;
+    }
+
     // Data still flowing: the read callback owns the needle.
     const qint64 now = monotonicMs();
     if (now - self->lastCallbackMs_.load(std::memory_order_relaxed) < kIdleTickMs) {
@@ -321,8 +326,8 @@ void AudioCapture::idle_timeout_callback(pa_mainloop_api* api, pa_time_event* e,
     }
 
     // Stream went idle (sink suspended with no playback): feed silence
-    // through the normal DSP path so ballistics keep integrating down
-    // to the batente instead of freezing mid-fall.
+    // through the normal DSP path so the target falls to the batente and
+    // the GUI spring keeps animating down instead of freezing mid-fall.
     const unsigned int channels = ss->channels;
     const unsigned int frames = ss->rate / (1000 / kIdleTickMs);
     self->silenceBuffer_.assign(static_cast<size_t>(frames) * channels, 0.0f);
@@ -333,30 +338,28 @@ void AudioCapture::idle_timeout_callback(pa_mainloop_api* api, pa_time_event* e,
     ref.deviceType = self->options_.deviceType;
 
     const float floorVu = self->minVu_.load(std::memory_order_relaxed);
-    float vuL = floorVu;
-    float vuR = floorVu;
-    self->ballisticsL_.setMobility(self->mobilityPos_.load(std::memory_order_relaxed),
-                                   self->mobilityNeg_.load(std::memory_order_relaxed));
-    self->ballisticsR_.setMobility(self->mobilityPos_.load(std::memory_order_relaxed),
-                                   self->mobilityNeg_.load(std::memory_order_relaxed));
-    processInterleavedFloatAudioToVuDb(self->silenceBuffer_.data(),
-                                        frames,
-                                        channels,
-                                        static_cast<float>(ss->rate),
-                                        ref,
-                                        self->ballisticsL_,
-                                        self->ballisticsR_,
-                                        self->dspState_,
-                                        floorVu,
-                                        self->maxVu_.load(std::memory_order_relaxed),
-                                        vuL,
-                                        vuR);
+    float targetL = floorVu;
+    float targetR = floorVu;
+    bool wokeUp = false;
+    processInterleavedFloatAudioToTargets(self->silenceBuffer_.data(),
+                                          frames,
+                                          channels,
+                                          static_cast<float>(ss->rate),
+                                          ref,
+                                          self->dspState_,
+                                          floorVu,
+                                          self->maxVu_.load(std::memory_order_relaxed),
+                                          targetL,
+                                          targetR,
+                                          wokeUp);
 
-    self->leftVuDb_.store(vuL, std::memory_order_relaxed);
-    self->rightVuDb_.store(vuR, std::memory_order_relaxed);
+    self->targetLeftVuDb_.store(targetL, std::memory_order_relaxed);
+    self->targetRightVuDb_.store(targetR, std::memory_order_relaxed);
+    if (wokeUp)
+        self->vuResetRequested_.store(true, std::memory_order_release);
 
     if (qEnvironmentVariableIsSet("VU_DEBUG")) {
-        qDebug() << "VU idle watchdog: silence fed, vuL =" << vuL << "floor" << floorVu;
+        qDebug() << "VU idle watchdog: silence fed, targetL =" << targetL << "floor" << floorVu;
     }
 }
 
@@ -364,12 +367,11 @@ bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
     // Stop current capture
     stop();
 
-    // Reset ballistics to the active skin's floor
+    // Reset target to the active skin's floor; the GUI resets its spring.
     const float floorVu = minVu_.load(std::memory_order_relaxed);
-    ballisticsL_.reset(floorVu);
-    ballisticsR_.reset(floorVu);
-    leftVuDb_.store(floorVu, std::memory_order_relaxed);
-    rightVuDb_.store(floorVu, std::memory_order_relaxed);
+    targetLeftVuDb_.store(floorVu, std::memory_order_relaxed);
+    targetRightVuDb_.store(floorVu, std::memory_order_relaxed);
+    vuResetRequested_.store(true, std::memory_order_release);
 
     // NEW: reset DSP state (era o motivo do click na troca)
     dspState_ = VuAudioDspState{};
@@ -438,9 +440,21 @@ void AudioCapture::setBallisticsMobility(float mobilityPos, float mobilityNeg) {
     mobilityNeg_.store(mobilityNeg, std::memory_order_relaxed);
 }
 
-float AudioCapture::leftVuDb() const { return leftVuDb_.load(std::memory_order_relaxed); }
+float AudioCapture::targetLeftVuDb() const { return targetLeftVuDb_.load(std::memory_order_relaxed); }
 
-float AudioCapture::rightVuDb() const { return rightVuDb_.load(std::memory_order_relaxed); }
+float AudioCapture::targetRightVuDb() const { return targetRightVuDb_.load(std::memory_order_relaxed); }
+
+bool AudioCapture::consumeVuReset() {
+    return vuResetRequested_.exchange(false, std::memory_order_acq_rel);
+}
+
+float AudioCapture::minVu() const { return minVu_.load(std::memory_order_relaxed); }
+
+float AudioCapture::maxVu() const { return maxVu_.load(std::memory_order_relaxed); }
+
+float AudioCapture::ballisticsMobilityPos() const { return mobilityPos_.load(std::memory_order_relaxed); }
+
+float AudioCapture::ballisticsMobilityNeg() const { return mobilityNeg_.load(std::memory_order_relaxed); }
 
 QList<AudioCapture::DeviceInfo> AudioCapture::enumerateInputDevices() {
     QList<DeviceInfo> result;
@@ -616,27 +630,34 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
     ref.deviceType = self->options_.deviceType;
 
     const float floorVu = self->minVu_.load(std::memory_order_relaxed);
-    float vuL = floorVu;
-    float vuR = floorVu;
-    const float mobilityPos = self->mobilityPos_.load(std::memory_order_relaxed);
-    const float mobilityNeg = self->mobilityNeg_.load(std::memory_order_relaxed);
-    self->ballisticsL_.setMobility(mobilityPos, mobilityNeg);
-    self->ballisticsR_.setMobility(mobilityPos, mobilityNeg);
-    processInterleavedFloatAudioToVuDb(data,
-                                        frames,
-                                        channels,
-                                        static_cast<float>(ss->rate),
-                                        ref,
-                                        self->ballisticsL_,
-                                        self->ballisticsR_,
-                                        self->dspState_,
-                                        floorVu,
-                                        self->maxVu_.load(std::memory_order_relaxed),
-                                        vuL,
-                                        vuR);
+    float targetL = floorVu;
+    float targetR = floorVu;
+    bool wokeUp = false;
+    processInterleavedFloatAudioToTargets(data,
+                                          frames,
+                                          channels,
+                                          static_cast<float>(ss->rate),
+                                          ref,
+                                          self->dspState_,
+                                          floorVu,
+                                          self->maxVu_.load(std::memory_order_relaxed),
+                                          targetL,
+                                          targetR,
+                                          wokeUp);
 
-    self->leftVuDb_.store(vuL, std::memory_order_relaxed);
-    self->rightVuDb_.store(vuR, std::memory_order_relaxed);
+    if (qEnvironmentVariableIsSet("VU_DEBUG")) {
+        static int dbgCount = 0;
+        if (++dbgCount % 100 == 1) {
+            qDebug() << "VU target out:" << targetL << targetR << "frames" << frames << "ch" << channels
+                     << "rate" << ss->rate;
+        }
+    }
+
+    self->targetLeftVuDb_.store(targetL, std::memory_order_relaxed);
+    self->targetRightVuDb_.store(targetR, std::memory_order_relaxed);
+    if (wokeUp)
+        self->vuResetRequested_.store(true, std::memory_order_release);
+    self->vuChanged_.store(true, std::memory_order_relaxed);
 
     pa_stream_drop(s);
 }
@@ -684,6 +705,10 @@ void AudioCapture::sink_info_callback(pa_context* c, const pa_sink_info* si, int
         return;
     }
 
+    self->targetIndex_ = si->index;
+    self->targetIsSink_ = true;
+    self->targetRunning_.store(si->state == PA_SINK_RUNNING, std::memory_order_relaxed);
+
     // Native sample spec: asking for float32 on an s32le monitor makes the
     // server insert a converter, and that reconfiguration can cut the phase
     // of audio already playing (audible click). stream_read_callback converts.
@@ -711,7 +736,11 @@ void AudioCapture::sink_info_callback(pa_context* c, const pa_sink_info* si, int
     // already playing (audible click). Small requests clicked in tests;
     // this size did not.
     attr.fragsize = 1024 * pa_sample_size(&si->sample_spec);
-    attr.maxlength = 8192 * pa_sample_size(&si->sample_spec);
+    // -1: o servidor escolhe. Teto fixo (8192 * pa_sample_size = 4096
+    // frames em float32 estéreo) fica menor que um quantum grande (8192
+    // frames) e o anel de captura estoura: o PipeWire descarta a maior
+    // parte do áudio e entrega só uma fração por quantum (agulha lenta).
+    attr.maxlength = (uint32_t)-1;
 
     if (pa_stream_connect_record(self->stream_, si->monitor_source_name, &attr, PA_STREAM_NOFLAGS) < 0) {
         const QString message = QStringLiteral("Failed to connect to sink monitor");
@@ -743,6 +772,10 @@ void AudioCapture::source_info_callback(pa_context* c, const pa_source_info* si,
         return;
     }
 
+    self->targetIndex_ = si->index;
+    self->targetIsSink_ = false;
+    self->targetRunning_.store(si->state == PA_SOURCE_RUNNING, std::memory_order_relaxed);
+
     // Same as the sink path: keep the native spec (a mic usually reports
     // s16le/s32le) and let stream_read_callback convert to float.
     pa_sample_spec nss = si->sample_spec; (void)nss;
@@ -760,7 +793,7 @@ void AudioCapture::source_info_callback(pa_context* c, const pa_source_info* si,
     pa_stream_set_read_callback(self->stream_, &AudioCapture::stream_read_callback, self);
 
     pa_buffer_attr attr;
-    attr.maxlength = 8192 * pa_sample_size(&si->sample_spec);
+    attr.maxlength = (uint32_t)-1; // servidor escolhe (ver comentário no sink)
     attr.tlength = (uint32_t)-1;
     attr.prebuf = (uint32_t)-1;
     attr.minreq = (uint32_t)-1;
@@ -806,11 +839,49 @@ void AudioCapture::server_info_callback(pa_context* c, const pa_server_info* inf
         pa_operation_unref(op);
 }
 
+void AudioCapture::subscription_callback(pa_context* c, pa_subscription_event_type_t t, uint32_t idx,
+                                         void* userdata) {
+    auto* self = static_cast<AudioCapture*>(userdata);
+    if (idx != self->targetIndex_ ||
+        (t & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_REMOVE) {
+        return;
+    }
+    const auto facility = t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
+    pa_operation* op = nullptr;
+    if (facility == PA_SUBSCRIPTION_EVENT_SINK && self->targetIsSink_) {
+        op = pa_context_get_sink_info_by_index(c, idx, &AudioCapture::sink_state_callback, self);
+    } else if (facility == PA_SUBSCRIPTION_EVENT_SOURCE && !self->targetIsSink_) {
+        op = pa_context_get_source_info_by_index(c, idx, &AudioCapture::source_state_callback, self);
+    }
+    if (op)
+        pa_operation_unref(op);
+}
+
+void AudioCapture::sink_state_callback(pa_context*, const pa_sink_info* si, int is_last, void* userdata) {
+    auto* self = static_cast<AudioCapture*>(userdata);
+    if (is_last > 0 || !si)
+        return;
+    self->targetRunning_.store(si->state == PA_SINK_RUNNING, std::memory_order_relaxed);
+}
+
+void AudioCapture::source_state_callback(pa_context*, const pa_source_info* si, int is_last, void* userdata) {
+    auto* self = static_cast<AudioCapture*>(userdata);
+    if (is_last > 0 || !si)
+        return;
+    self->targetRunning_.store(si->state == PA_SOURCE_RUNNING, std::memory_order_relaxed);
+}
+
 void AudioCapture::context_state_callback(pa_context* c, void* userdata) {
     auto* self = static_cast<AudioCapture*>(userdata);
 
     switch (pa_context_get_state(c)) {
     case PA_CONTEXT_READY: {
+        pa_context_set_subscribe_callback(c, &AudioCapture::subscription_callback, self);
+        pa_operation* sub = pa_context_subscribe(
+            c, static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE),
+            nullptr, nullptr);
+        if (sub)
+            pa_operation_unref(sub);
         pa_operation* op = nullptr;
         if (self->options_.deviceName.isEmpty()) {
             // No explicit device: resolve the server default first, then
