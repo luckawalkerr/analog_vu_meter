@@ -31,6 +31,10 @@ void resolveCurrentAudioDevice(const QString& deviceName, AudioQueueRef queue, O
     if (!deviceName.isEmpty()) {
         CFStringRef deviceUID = CFStringCreateWithCString(
             kCFAllocatorDefault, deviceName.toUtf8().constData(), kCFStringEncodingUTF8);
+        if (!deviceUID) {
+            *statusOut = paramErr;
+            return;
+        }
 
         *statusOut =
             AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &deviceUID, sizeof(deviceUID));
@@ -70,14 +74,21 @@ UInt32 audioDeviceChannelCount(AudioDeviceID deviceID, AudioObjectPropertyScope 
     if (AudioObjectGetPropertyDataSize(deviceID, &propertyAddress, 0, nullptr, &dataSize) != noErr)
         return 0;
 
+    if (dataSize < sizeof(AudioBufferList))
+        return 0;
     std::vector<UInt8> bufferListData(dataSize);
     AudioBufferList* bufferList = reinterpret_cast<AudioBufferList*>(bufferListData.data());
 
     if (AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nullptr, &dataSize, bufferList) != noErr)
         return 0;
+    if (dataSize < sizeof(UInt32))
+        return 0;
 
+    const UInt32 maxBuffers =
+        (dataSize - sizeof(UInt32)) / sizeof(AudioBuffer) + 1;
+    const UInt32 count = std::min(bufferList->mNumberBuffers, maxBuffers);
     UInt32 channels = 0;
-    for (UInt32 i = 0; i < bufferList->mNumberBuffers; ++i) {
+    for (UInt32 i = 0; i < count; ++i) {
         channels += bufferList->mBuffers[i].mNumberChannels;
     }
     return channels;
@@ -121,7 +132,12 @@ void appendAudioDevicesForScope(QString* out, const std::vector<AudioDeviceID>& 
 } // namespace
 
 AudioCapture::AudioCapture(const Options& options, QObject* parent)
-    : QObject(parent), options_(options), currentDeviceUID_(options.deviceName) {}
+    : QObject(parent), options_(options), currentDeviceUID_(options.deviceName) {
+    const bool refValid = std::isfinite(options_.referenceDbfs);
+    refDbfs_.store(refValid ? options_.referenceDbfs : -14.0, std::memory_order_relaxed);
+    refDbfsOverride_.store(refValid && options_.referenceDbfsOverride, std::memory_order_relaxed);
+    deviceType_.store(options_.deviceType, std::memory_order_relaxed);
+}
 
 AudioCapture::~AudioCapture() { stop(); }
 
@@ -227,12 +243,9 @@ bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
     // Stop current capture
     stop();
 
-    // Reset smoothed values and target; the GUI resets its spring.
-    rmsL_smooth_ = 0.0f;
-    rmsR_smooth_ = 0.0f;
-    prevL_ = 0.0f;
-    prevR_ = 0.0f;
-    meterAwake_ = false;
+    // Reset smoothed values and target; the callback consumes the reset so
+    // the UI never writes state concurrently with an in-flight callback.
+    dspResetRequested_.store(true, std::memory_order_release);
     targetLeftVuDb_.store(kMinVu, std::memory_order_relaxed);
     targetRightVuDb_.store(kMinVu, std::memory_order_relaxed);
     vuResetRequested_.store(true, std::memory_order_release);
@@ -253,14 +266,20 @@ bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
 
 QString AudioCapture::currentDeviceUID() const { return currentDeviceUID_; }
 
-double AudioCapture::referenceDbfs() const { return options_.referenceDbfs; }
+double AudioCapture::referenceDbfs() const { return refDbfs_.load(std::memory_order_relaxed); }
 
 void AudioCapture::setReferenceDbfs(double value) {
+    if (!std::isfinite(value))
+        return;
+    refDbfs_.store(value, std::memory_order_relaxed);
+    refDbfsOverride_.store(true, std::memory_order_relaxed);
     options_.referenceDbfs = value;
     options_.referenceDbfsOverride = true;
 }
 
 void AudioCapture::setBallisticsMobility(float mobilityPos, float mobilityNeg) {
+    if (!std::isfinite(mobilityPos) || !std::isfinite(mobilityNeg))
+        return;
     mobilityPos_.store(mobilityPos, std::memory_order_relaxed);
     mobilityNeg_.store(mobilityNeg, std::memory_order_relaxed);
 }
@@ -271,6 +290,13 @@ float AudioCapture::targetRightVuDb() const { return targetRightVuDb_.load(std::
 
 bool AudioCapture::consumeVuReset() {
     return vuResetRequested_.exchange(false, std::memory_order_acq_rel);
+}
+
+void AudioCapture::setVuRange(float minVu, float maxVu) {
+    if (!std::isfinite(minVu) || !std::isfinite(maxVu) || !(minVu < maxVu))
+        return;
+    minVu_.store(minVu, std::memory_order_relaxed);
+    maxVu_.store(maxVu, std::memory_order_relaxed);
 }
 
 float AudioCapture::minVu() const { return minVu_.load(std::memory_order_relaxed); }
@@ -414,18 +440,29 @@ void AudioCapture::audioInputCallback(void* inUserData,
 }
 
 void AudioCapture::processAudioBuffer(const float* data, unsigned int frames, unsigned int channels, float sampleRate) {
+    if (dspResetRequested_.exchange(false, std::memory_order_acq_rel)) {
+        rmsL_smooth_ = 0.0f;
+        rmsR_smooth_ = 0.0f;
+        prevL_ = 0.0f;
+        prevR_ = 0.0f;
+        meterAwake_ = false;
+    }
+
+    const float minVu = minVu_.load(std::memory_order_relaxed);
+    const float maxVu = maxVu_.load(std::memory_order_relaxed);
+
     VuReferenceOptions ref;
-    ref.referenceDbfs = options_.referenceDbfs;
-    ref.referenceDbfsOverride = options_.referenceDbfsOverride;
-    ref.deviceType = options_.deviceType;
+    ref.referenceDbfs = refDbfs_.load(std::memory_order_relaxed);
+    ref.referenceDbfsOverride = refDbfsOverride_.load(std::memory_order_relaxed);
+    ref.deviceType = deviceType_.load(std::memory_order_relaxed);
 
     VuAudioDspState dspState;
     dspState.rmsL_smooth = rmsL_smooth_;
     dspState.rmsR_smooth = rmsR_smooth_;
     dspState.meterAwake = meterAwake_;
 
-    float targetL = kMinVu;
-    float targetR = kMinVu;
+    float targetL = minVu;
+    float targetR = minVu;
     bool wokeUp = false;
     processInterleavedFloatAudioToTargets(data,
                                           frames,
@@ -433,8 +470,8 @@ void AudioCapture::processAudioBuffer(const float* data, unsigned int frames, un
                                           sampleRate,
                                           ref,
                                           dspState,
-                                          kMinVu,
-                                          kMaxVu,
+                                          minVu,
+                                          maxVu,
                                           targetL,
                                           targetR,
                                           wokeUp);

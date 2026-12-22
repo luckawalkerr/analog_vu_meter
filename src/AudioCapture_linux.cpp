@@ -4,6 +4,7 @@
 #include "VuAudioDsp.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <thread>
@@ -136,13 +137,18 @@ void sourceListCallback(pa_context*, const pa_source_info* info, int eol, void* 
 
 bool waitForPaContextReady(pa_mainloop* ml, pa_context* ctx) {
     bool ready = false;
-    int ret = 0;
 
     pa_context_set_state_callback(ctx, &paReadyFlagCallback, &ready);
-    pa_context_connect(ctx, nullptr, PA_CONTEXT_NOFLAGS, nullptr);
+    if (pa_context_connect(ctx, nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
+        pa_context_set_state_callback(ctx, nullptr, nullptr);
+        return false;
+    }
 
-    while (!ready)
-        pa_mainloop_iterate(ml, 1, &ret);
+    while (!ready) {
+        int ret = 0;
+        if (pa_mainloop_iterate(ml, 1, &ret) < 0)
+            break;
+    }
 
     // 'ready' lives on this frame: the callback must not outlive it. Clearing
     // also keeps the context free of callbacks that the callers never read.
@@ -152,9 +158,13 @@ bool waitForPaContextReady(pa_mainloop* ml, pa_context* ctx) {
 }
 
 void runPaOperation(pa_mainloop* ml, pa_operation* op) {
-    int ret = 0;
-    while (pa_operation_get_state(op) == PA_OPERATION_RUNNING)
-        pa_mainloop_iterate(ml, 1, &ret);
+    if (!op)
+        return;
+    while (pa_operation_get_state(op) == PA_OPERATION_RUNNING) {
+        int ret = 0;
+        if (pa_mainloop_iterate(ml, 1, &ret) < 0)
+            break;
+    }
     pa_operation_unref(op);
 }
 
@@ -176,7 +186,12 @@ pa_usec_t nextIdleTickRt() {
 } // namespace
 
 AudioCapture::AudioCapture(const Options& options, QObject* parent)
-    : QObject(parent), options_(options), currentDeviceUID_(options.deviceName) {}
+    : QObject(parent), options_(options), currentDeviceUID_(options.deviceName) {
+    const bool refValid = std::isfinite(options_.referenceDbfs);
+    refDbfs_.store(refValid ? options_.referenceDbfs : -14.0, std::memory_order_relaxed);
+    refDbfsOverride_.store(refValid && options_.referenceDbfsOverride, std::memory_order_relaxed);
+    deviceType_.store(options_.deviceType, std::memory_order_relaxed);
+}
 
 AudioCapture::~AudioCapture() { stop(); }
 
@@ -221,11 +236,19 @@ bool AudioCapture::start(QString* errorOut) {
         return false;
     }
 
-    // Start the PulseAudio mainloop in a separate thread, but with simple synchronization
+    // Start the PulseAudio mainloop in a separate thread. All mainloop access
+    // happens on that thread; stop() only flips running_ and wakes the poll.
+    // The bounded poll timeout avoids a lost wakeup leaving join() hung.
     streamState_.store(0, std::memory_order_relaxed);
     thread_ = std::thread([this]() {
-        int ret = 0;
-        pa_mainloop_run(mainloop_, &ret);
+        while (running_.load(std::memory_order_acquire)) {
+            if (pa_mainloop_prepare(mainloop_, 50000) < 0)
+                break;
+            if (pa_mainloop_poll(mainloop_) < 0)
+                break;
+            if (pa_mainloop_dispatch(mainloop_) < 0)
+                break;
+        }
     });
 
     if (errorOut) {
@@ -240,7 +263,7 @@ void AudioCapture::stop() {
     }
 
     if (mainloop_) {
-        pa_mainloop_quit(mainloop_, 0);
+        pa_mainloop_wakeup(mainloop_);
     }
 
     if (thread_.joinable()) {
@@ -333,9 +356,9 @@ void AudioCapture::idle_timeout_callback(pa_mainloop_api* api, pa_time_event* e,
     self->silenceBuffer_.assign(static_cast<size_t>(frames) * channels, 0.0f);
 
     VuReferenceOptions ref;
-    ref.referenceDbfs = self->options_.referenceDbfs;
-    ref.referenceDbfsOverride = self->options_.referenceDbfsOverride;
-    ref.deviceType = self->options_.deviceType;
+    ref.referenceDbfs = self->refDbfs_.load(std::memory_order_relaxed);
+    ref.referenceDbfsOverride = self->refDbfsOverride_.load(std::memory_order_relaxed);
+    ref.deviceType = self->deviceType_.load(std::memory_order_relaxed);
 
     const float floorVu = self->minVu_.load(std::memory_order_relaxed);
     float targetL = floorVu;
@@ -383,6 +406,7 @@ bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
     // DSP calibration; the capture lookup itself always uses the source.
     options_.deviceName = deviceUID;
     options_.deviceType = deviceUID.endsWith(QLatin1String(".monitor")) ? 0 : 1;
+    deviceType_.store(options_.deviceType, std::memory_order_relaxed);
 
     if (!start(errorOut)) {
         return false;
@@ -404,8 +428,13 @@ bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
     if (state != 1) {
         stop();
         if (errorOut) {
-            *errorOut = (state == 2 && !lastErrorMessage_.isEmpty())
-                            ? lastErrorMessage_
+            QString lastError;
+            {
+                std::lock_guard<std::mutex> lock(errorMutex_);
+                lastError = lastErrorMessage_;
+            }
+            *errorOut = (state == 2 && !lastError.isEmpty())
+                            ? lastError
                             : QStringLiteral("Timed out waiting for PulseAudio stream");
         }
         return false;
@@ -419,9 +448,13 @@ bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
 
 QString AudioCapture::currentDeviceUID() const { return currentDeviceUID_; }
 
-double AudioCapture::referenceDbfs() const { return options_.referenceDbfs; }
+double AudioCapture::referenceDbfs() const { return refDbfs_.load(std::memory_order_relaxed); }
 
 void AudioCapture::setReferenceDbfs(double value) {
+    if (!std::isfinite(value))
+        return;
+    refDbfs_.store(value, std::memory_order_relaxed);
+    refDbfsOverride_.store(true, std::memory_order_relaxed);
     options_.referenceDbfs = value;
     options_.referenceDbfsOverride = true;
 }
@@ -436,6 +469,8 @@ void AudioCapture::setVuRange(float minVu, float maxVu) {
 }
 
 void AudioCapture::setBallisticsMobility(float mobilityPos, float mobilityNeg) {
+    if (!std::isfinite(mobilityPos) || !std::isfinite(mobilityNeg))
+        return;
     mobilityPos_.store(mobilityPos, std::memory_order_relaxed);
     mobilityNeg_.store(mobilityNeg, std::memory_order_relaxed);
 }
@@ -480,8 +515,11 @@ QList<AudioCapture::DeviceInfo> AudioCapture::enumerateInputDevices() {
     // Get default source
     QString defaultSource;
     auto server_cb = [](pa_context*, const pa_server_info* info, void* userdata) {
+        if (!info)
+            return;
         auto* defSource = static_cast<QString*>(userdata);
-        *defSource = QString::fromUtf8(info->default_source_name);
+        if (info->default_source_name)
+            *defSource = QString::fromUtf8(info->default_source_name);
     };
 
     runPaOperation(ml, pa_context_get_server_info(ctx, server_cb, &defaultSource));
@@ -525,9 +563,13 @@ QString AudioCapture::listDevicesString() {
     QString defaultSource;
 
     auto server_cb = [](pa_context*, const pa_server_info* info, void* userdata) {
+        if (!info)
+            return;
         auto* pair = static_cast<QPair<QString, QString>*>(userdata);
-        pair->first = QString::fromUtf8(info->default_sink_name);
-        pair->second = QString::fromUtf8(info->default_source_name);
+        if (info->default_sink_name)
+            pair->first = QString::fromUtf8(info->default_sink_name);
+        if (info->default_source_name)
+            pair->second = QString::fromUtf8(info->default_source_name);
     };
 
     QPair<QString, QString> defaults;
@@ -593,7 +635,7 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
         const QString message =
             QStringLiteral("Unsupported capture sample format: %1")
                 .arg(QString::fromUtf8(pa_sample_format_to_string(ss->format)));
-        self->lastErrorMessage_ = message;
+        self->setStreamError(message);
         self->streamState_.store(2, std::memory_order_release);
         emit self->errorOccurred(message);
         // Teardown from the caller thread would join this one; disconnect
@@ -625,9 +667,9 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
     const float* data = self->floatBuffer_.data();
 
     VuReferenceOptions ref;
-    ref.referenceDbfs = self->options_.referenceDbfs;
-    ref.referenceDbfsOverride = self->options_.referenceDbfsOverride;
-    ref.deviceType = self->options_.deviceType;
+    ref.referenceDbfs = self->refDbfs_.load(std::memory_order_relaxed);
+    ref.referenceDbfsOverride = self->refDbfsOverride_.load(std::memory_order_relaxed);
+    ref.deviceType = self->deviceType_.load(std::memory_order_relaxed);
 
     const float floorVu = self->minVu_.load(std::memory_order_relaxed);
     float targetL = floorVu;
@@ -673,7 +715,7 @@ void AudioCapture::stream_state_callback(pa_stream* s, void* userdata) {
     }
     case PA_STREAM_FAILED: {
         const QString message = QStringLiteral("PulseAudio stream failed");
-        self->lastErrorMessage_ = message;
+        self->setStreamError(message);
         self->streamState_.store(2, std::memory_order_release);
         emit self->errorOccurred(message);
         break;
@@ -694,7 +736,7 @@ void AudioCapture::sink_info_callback(pa_context* c, const pa_sink_info* si, int
     }
     if (is_last < 0 || !si) {
         const QString message = QStringLiteral("Failed to get sink info");
-        self->lastErrorMessage_ = message;
+        self->setStreamError(message);
         self->streamState_.store(2, std::memory_order_release);
         emit self->errorOccurred(message);
         return;
@@ -718,7 +760,7 @@ void AudioCapture::sink_info_callback(pa_context* c, const pa_sink_info* si, int
 
     if (!self->stream_) {
         const QString message = QStringLiteral("Failed to create PulseAudio stream");
-        self->lastErrorMessage_ = message;
+        self->setStreamError(message);
         self->streamState_.store(2, std::memory_order_release);
         emit self->errorOccurred(message);
         return;
@@ -744,7 +786,7 @@ void AudioCapture::sink_info_callback(pa_context* c, const pa_sink_info* si, int
 
     if (pa_stream_connect_record(self->stream_, si->monitor_source_name, &attr, PA_STREAM_NOFLAGS) < 0) {
         const QString message = QStringLiteral("Failed to connect to sink monitor");
-        self->lastErrorMessage_ = message;
+        self->setStreamError(message);
         self->streamState_.store(2, std::memory_order_release);
         emit self->errorOccurred(message);
     }
@@ -761,7 +803,7 @@ void AudioCapture::source_info_callback(pa_context* c, const pa_source_info* si,
     }
     if (is_last < 0 || !si) {
         const QString message = QStringLiteral("Failed to get source info");
-        self->lastErrorMessage_ = message;
+        self->setStreamError(message);
         self->streamState_.store(2, std::memory_order_release);
         emit self->errorOccurred(message);
         return;
@@ -784,7 +826,7 @@ void AudioCapture::source_info_callback(pa_context* c, const pa_source_info* si,
 
     if (!self->stream_) {
         const QString message = QStringLiteral("Failed to create PulseAudio stream");
-        self->lastErrorMessage_ = message;
+        self->setStreamError(message);
         self->streamState_.store(2, std::memory_order_release);
         emit self->errorOccurred(message);
         return;
@@ -803,7 +845,7 @@ void AudioCapture::source_info_callback(pa_context* c, const pa_source_info* si,
 
     if (pa_stream_connect_record(self->stream_, si->name, &attr, PA_STREAM_NOFLAGS) < 0) {
         const QString message = QStringLiteral("Failed to connect to source");
-        self->lastErrorMessage_ = message;
+        self->setStreamError(message);
         self->streamState_.store(2, std::memory_order_release);
         emit self->errorOccurred(message);
     }
@@ -814,23 +856,25 @@ void AudioCapture::server_info_callback(pa_context* c, const pa_server_info* inf
 
     if (!info) {
         const QString message = QStringLiteral("Failed to get server info");
-        self->lastErrorMessage_ = message;
+        self->setStreamError(message);
         self->streamState_.store(2, std::memory_order_release);
         emit self->errorOccurred(message);
         return;
     }
 
-    const char* name = (self->options_.deviceType == 1) ? info->default_source_name : info->default_sink_name;
+    const char* name =
+        (self->deviceType_.load(std::memory_order_relaxed) == 1) ? info->default_source_name
+                                                                 : info->default_sink_name;
     if (!name) {
         const QString message = QStringLiteral("No default audio device found");
-        self->lastErrorMessage_ = message;
+        self->setStreamError(message);
         self->streamState_.store(2, std::memory_order_release);
         emit self->errorOccurred(message);
         return;
     }
 
     pa_operation* op = nullptr;
-    if (self->options_.deviceType == 1) {
+    if (self->deviceType_.load(std::memory_order_relaxed) == 1) {
         op = pa_context_get_source_info_by_name(c, name, &AudioCapture::source_info_callback, self);
     } else {
         op = pa_context_get_sink_info_by_name(c, name, &AudioCapture::sink_info_callback, self);
@@ -892,7 +936,7 @@ void AudioCapture::context_state_callback(pa_context* c, void* userdata) {
             const QByteArray utf8 = self->options_.deviceName.toUtf8();
             // A monitor source is still a source: connect to it directly.
             // Only a plain type-0 name is a sink whose monitor we resolve.
-            const bool isSource = self->options_.deviceType == 1
+            const bool isSource = self->deviceType_.load(std::memory_order_relaxed) == 1
                                   || self->options_.deviceName.endsWith(QLatin1String(".monitor"));
             if (isSource) {
                 op = pa_context_get_source_info_by_name(c, utf8.constData(),
@@ -907,7 +951,7 @@ void AudioCapture::context_state_callback(pa_context* c, void* userdata) {
     }
     case PA_CONTEXT_FAILED: {
         const QString message = QStringLiteral("PulseAudio context failed");
-        self->lastErrorMessage_ = message;
+        self->setStreamError(message);
         self->streamState_.store(2, std::memory_order_release);
         emit self->errorOccurred(message);
         break;

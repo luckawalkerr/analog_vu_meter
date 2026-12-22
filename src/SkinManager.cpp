@@ -1,5 +1,6 @@
 #include "SkinManager.h"
 
+#include "SafePath.h"
 #include "VUMeterScale.h"
 
 #include <QDir>
@@ -11,6 +12,7 @@
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 
@@ -79,11 +81,26 @@ VUMeterScaleTable scaleTableFromCalibration(const VUMeterCalibration& c) {
             {static_cast<float>(c.maxLevel), static_cast<float>(c.maxAngle)}};
 }
 
+VUMeterScaleTable sanitizeScaleTable(VUMeterScaleTable t) {
+    t.erase(std::remove_if(t.begin(), t.end(),
+                           [](const auto& p) { return !std::isfinite(p.first) || !std::isfinite(p.second); }),
+            t.end());
+    std::sort(t.begin(), t.end(), [](const auto& a0, const auto& a1) { return a0.first < a1.first; });
+    VUMeterScaleTable out;
+    out.reserve(t.size());
+    for (const auto& p : t) {
+        if (out.isEmpty() || p.first > out.last().first)
+            out.push_back(p);
+    }
+    return out;
+}
+
 VUMeterScaleTable parseScaleTable(const QJsonValue& v, const VUMeterCalibration& fallbackCalib, QStringList* warnings) {
     if (!v.isArray()) {
         if (!v.isUndefined() && warnings)
             warnings->push_back(QStringLiteral("scaleTable is not an array; falling back to calibration triple"));
-        return scaleTableFromCalibration(fallbackCalib);
+        const VUMeterScaleTable fallback = sanitizeScaleTable(scaleTableFromCalibration(fallbackCalib));
+        return fallback.size() >= 2 ? fallback : builtInDefaultScaleTable();
     }
 
     const QJsonArray a = v.toArray();
@@ -103,13 +120,14 @@ VUMeterScaleTable parseScaleTable(const QJsonValue& v, const VUMeterCalibration&
         t.push_back({static_cast<float>(levelV.toDouble()), static_cast<float>(angleV.toDouble())});
     }
 
-    if (t.isEmpty()) {
+    t = sanitizeScaleTable(std::move(t));
+    if (t.size() < 2) {
         if (warnings)
             warnings->push_back(QStringLiteral("scaleTable had no valid entries; falling back to calibration triple"));
-        return scaleTableFromCalibration(fallbackCalib);
+        const VUMeterScaleTable fallback = sanitizeScaleTable(scaleTableFromCalibration(fallbackCalib));
+        return fallback.size() >= 2 ? fallback : builtInDefaultScaleTable();
     }
 
-    std::sort(t.begin(), t.end(), [](const auto& a0, const auto& a1) { return a0.first < a1.first; });
     return t;
 }
 
@@ -144,13 +162,24 @@ bool parseMeter(const QJsonObject& meterObj, const QDir& skinDir, VUMeterSkin* o
 
     *outScale = parseScaleTable(meterObj.value(QStringLiteral("scaleTable")), outSkin->calib, warnings);
 
-    const QString faceAbs = skinDir.filePath(faceRel);
-    const QString needleAbs = skinDir.filePath(needleRel);
-    const QString capAbs = skinDir.filePath(capRel);
+    auto resolveAsset = [&](const QString& rel, QString* outAbs) {
+        if (!resolvePathUnderDir(skinDir, rel, outAbs)) {
+            if (warnings)
+                warnings->push_back(QStringLiteral("Unsafe asset path: %1").arg(rel));
+            return false;
+        }
+        return true;
+    };
 
-    const bool okFace = loadPixmap(&outSkin->face, faceAbs, warnings);
-    const bool okNeedle = loadPixmap(&outSkin->needle, needleAbs, warnings);
-    const bool okCap = loadPixmap(&outSkin->cap, capAbs, warnings);
+    QString faceAbs;
+    QString needleAbs;
+    QString capAbs;
+    const bool pathsOk = resolveAsset(faceRel, &faceAbs) & resolveAsset(needleRel, &needleAbs) &
+                         resolveAsset(capRel, &capAbs);
+
+    const bool okFace = pathsOk && loadPixmap(&outSkin->face, faceAbs, warnings);
+    const bool okNeedle = pathsOk && loadPixmap(&outSkin->needle, needleAbs, warnings);
+    const bool okCap = pathsOk && loadPixmap(&outSkin->cap, capAbs, warnings);
 
     return okFace && okNeedle && okCap;
 }

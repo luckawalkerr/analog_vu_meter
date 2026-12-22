@@ -1,5 +1,7 @@
 #include "VUMeterScale.h"
 
+#include <cmath>
+
 VUMeterScaleTable builtInDefaultScaleTable() {
     return {{-20, -47},
             {-10, -34},
@@ -17,7 +19,7 @@ VUMeterScaleTable builtInDefaultScaleTable() {
 }
 
 float vuToAngleDeg(float vuDb, const VUMeterScaleTable& table) {
-    if (table.isEmpty()) {
+    if (table.isEmpty() || !std::isfinite(vuDb)) {
         return 0.0f;
     }
 
@@ -35,6 +37,8 @@ float vuToAngleDeg(float vuDb, const VUMeterScaleTable& table) {
         const float a0 = table[i].second;
         const float v1 = table[i + 1].first;
         const float a1 = table[i + 1].second;
+        if (!(v1 > v0))
+            continue;
 
         if (vuDb >= v0 && vuDb <= v1) {
             const float t = (vuDb - v0) / (v1 - v0);

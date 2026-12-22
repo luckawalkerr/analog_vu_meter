@@ -426,8 +426,9 @@ void MainWindow::onDeviceSelected(QAction* action) {
                              tr("Device Switch Failed"),
                              tr("Failed to switch to device: %1\n\nError: %2").arg(action->text()).arg(err));
 
-        // Refresh menu to restore correct selection
-        refreshDeviceMenu();
+        // Refresh menu to restore correct selection. Deferred: clearing the
+        // menu destroys the QAction that is still on the triggered() stack.
+        QTimer::singleShot(0, this, &MainWindow::refreshDeviceMenu);
     } else {
         // Persist only confirmed switches so a failed one is not restored
         appSettings().setValue(QStringLiteral("audioSource"), deviceUID);

@@ -174,7 +174,9 @@ void StereoVUMeterWidget::paintEvent(QPaintEvent*) {
 
     // Skin mode uses the image's aspect ratio
     if (style_ == VUMeterStyle::Skin) {
-        aspect = qreal(skin_.single.face.width()) / qreal(skin_.single.face.height());
+        if (!skin_.single.face.isNull() && skin_.single.face.height() > 0) {
+            aspect = qreal(skin_.single.face.width()) / qreal(skin_.single.face.height());
+        }
     }
 
     const qreal gap =
@@ -224,7 +226,7 @@ void StereoVUMeterWidget::paintEvent(QPaintEvent*) {
 }
 
 qreal StereoVUMeterWidget::contentAspect() const {
-    if (style_ == VUMeterStyle::Skin && !skin_.single.face.isNull()) {
+    if (style_ == VUMeterStyle::Skin && !skin_.single.face.isNull() && skin_.single.face.height() > 0) {
         return qreal(skin_.single.face.width()) / qreal(skin_.single.face.height());
     }
     return 1.75;
@@ -335,6 +337,11 @@ void StereoVUMeterWidget::drawMeterImageOnly(QPainter& p,
                                              VUMeterSkin& skin,
                                              SkinRenderCache& cache,
                                              const VUMeterScaleTable& scaleTable) {
+    if (skin.face.isNull() || skin.needle.isNull() || skin.cap.isNull() ||
+        skin.face.width() <= 0 || skin.face.height() <= 0) {
+        return;
+    }
+
     if (!cache.valid) {
         // Fallback: direct draw if cache could not be built.
         p.drawPixmap(rect, skin.face, skin.face.rect());

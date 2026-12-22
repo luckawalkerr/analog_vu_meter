@@ -5,6 +5,7 @@
 #include <QString>
 
 #include <atomic>
+#include <mutex>
 #include <thread>
 
 #include "VUBallistics.h"
@@ -142,9 +143,19 @@ class AudioCapture final : public QObject {
     Options options_;
     QString currentDeviceUID_;
 
-    // Last async failure message; set on the PA thread before streamState_
-    // flips to failed, read by switchDevice after it observes that flip.
+    // Last async failure message; protected because it is written on the PA
+    // thread and read by switchDevice on the UI thread.
+    std::mutex errorMutex_;
     QString lastErrorMessage_;
+    void setStreamError(const QString& message) {
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        lastErrorMessage_ = message;
+    }
+
+    // Audio-thread copies of options that can change while capture is running.
+    std::atomic<double> refDbfs_{-14.0};
+    std::atomic<bool> refDbfsOverride_{false};
+    std::atomic<int> deviceType_{0};
 
     std::atomic<float> targetLeftVuDb_{-22.0f};
     std::atomic<float> targetRightVuDb_{-22.0f};
@@ -171,6 +182,7 @@ class AudioCapture final : public QObject {
     float prevL_ = 0.0f;
     float prevR_ = 0.0f;
     bool meterAwake_ = false;
+    std::atomic<bool> dspResetRequested_{false};
 #else
     std::thread thread_;
     pa_mainloop* mainloop_ = nullptr;

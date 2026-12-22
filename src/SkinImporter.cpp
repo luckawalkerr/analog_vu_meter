@@ -1,5 +1,6 @@
 #include "SkinImporter.h"
 
+#include "SafePath.h"
 #include "VUMeterScale.h"
 #include "VUMeterSkin.h"
 
@@ -54,29 +55,15 @@ QMap<QString, QString> lowerNameToActualFile(const QDir& dir) {
 }
 
 #if defined(ANALOGVU_HAS_LIBZIP) && (ANALOGVU_HAS_LIBZIP == 1)
-bool isParentReferencePath(const QString& cleaned) {
-    return cleaned.startsWith(QStringLiteral("../")) || cleaned == QStringLiteral("..") ||
-           cleaned.contains(QStringLiteral("/../"));
-}
+constexpr zip_uint64_t kMaxExtractedBytes = 100ULL * 1024ULL * 1024ULL;
 
 bool isSafeZipEntryPath(const QString& entryName) {
-    if (entryName.isEmpty())
-        return false;
-    if (entryName.startsWith('/') || entryName.startsWith('\\'))
-        return false;
-
-    const QString cleaned = QDir::cleanPath(entryName);
-    if (cleaned == QStringLiteral(".") || cleaned.isEmpty())
-        return false;
-    if (isParentReferencePath(cleaned))
-        return false;
-
-    // Avoid Windows drive paths like C:\...
-    if (cleaned.size() >= 2 && cleaned[1] == ':')
-        return false;
-
-    return true;
+    return isSafeRelativeAssetPath(entryName);
 }
+
+struct ExtractBudget {
+    zip_uint64_t remaining = kMaxExtractedBytes;
+};
 
 bool setError(QString* errorOut, const QString& message) {
     if (errorOut)
@@ -91,7 +78,7 @@ bool mkpathOrError(const QString& path, QString* errorOut) {
 }
 
 bool extractEntryToFile(zip_t* za, zip_uint64_t index, const QString& entryName, const QString& outPath,
-                        QString* errorOut) {
+                        ExtractBudget& budget, QString* errorOut) {
     zip_file_t* zf = zip_fopen_index(za, index, 0);
     if (!zf)
         return setError(errorOut, QStringLiteral("Failed to open ZIP entry: %1").arg(entryName));
@@ -112,6 +99,10 @@ bool extractEntryToFile(zip_t* za, zip_uint64_t index, const QString& entryName,
         if (bytes == 0)
             break;
 
+        if (static_cast<zip_uint64_t>(bytes) > budget.remaining)
+            return setError(errorOut, QStringLiteral("ZIP contents exceed size limit"));
+        budget.remaining -= static_cast<zip_uint64_t>(bytes);
+
         if (out.write(buf, bytes) != bytes) {
             zip_fclose(zf);
             return setError(errorOut, QStringLiteral("Short write: %1").arg(outPath));
@@ -123,7 +114,8 @@ bool extractEntryToFile(zip_t* za, zip_uint64_t index, const QString& entryName,
 }
 
 // Extrai uma entrada. Retorna true para entrada ignorada (stat falhou ou nome vazio).
-bool extractEntry(zip_t* za, zip_uint64_t index, const QDir& destDir, QString* errorOut) {
+bool extractEntry(zip_t* za, zip_uint64_t index, const QDir& destDir, ExtractBudget& budget,
+                  QString* errorOut) {
     zip_stat_t st;
     if (zip_stat_index(za, index, 0, &st) != 0)
         return true;
@@ -135,7 +127,9 @@ bool extractEntry(zip_t* za, zip_uint64_t index, const QDir& destDir, QString* e
     if (!isSafeZipEntryPath(entryName))
         return setError(errorOut, QStringLiteral("Unsafe ZIP entry path: %1").arg(entryName));
 
-    const QString outPath = destDir.filePath(entryName);
+    QString outPath;
+    if (!resolvePathUnderDir(destDir, entryName, &outPath))
+        return setError(errorOut, QStringLiteral("Unsafe ZIP entry path: %1").arg(entryName));
     if (entryName.endsWith('/'))
         return mkpathOrError(outPath, errorOut);
 
@@ -144,7 +138,7 @@ bool extractEntry(zip_t* za, zip_uint64_t index, const QDir& destDir, QString* e
     if (!parentDir.exists() && !mkpathOrError(parentDir.absolutePath(), errorOut))
         return false;
 
-    return extractEntryToFile(za, index, entryName, outPath, errorOut);
+    return extractEntryToFile(za, index, entryName, outPath, budget, errorOut);
 }
 
 class ZipReader {
@@ -172,8 +166,15 @@ class ZipReader {
         }
 
         const zip_int64_t n = zip_get_num_entries(za, 0);
+        if (n < 0) {
+            if (errorOut)
+                *errorOut = QStringLiteral("Failed to read ZIP directory");
+            zip_close(za);
+            return false;
+        }
+        ExtractBudget budget;
         for (zip_uint64_t i = 0; i < static_cast<zip_uint64_t>(n); ++i) {
-            if (!extractEntry(za, i, destDir, errorOut)) {
+            if (!extractEntry(za, i, destDir, budget, errorOut)) {
                 zip_close(za);
                 return false;
             }

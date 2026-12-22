@@ -13,6 +13,8 @@ void VUBallistics::reset(float valueDb) {
 }
 
 void VUBallistics::setMobility(float mobilityPos, float mobilityNeg) {
+    if (!std::isfinite(mobilityPos) || !std::isfinite(mobilityNeg))
+        return;
     const float mPos = std::clamp(mobilityPos, 0.01f, 1.0f);
     const float mNeg = std::clamp(mobilityNeg, 0.01f, 1.0f);
 
@@ -24,7 +26,9 @@ void VUBallistics::setMobility(float mobilityPos, float mobilityNeg) {
 }
 
 float VUBallistics::process(float targetDb, float dtSeconds, float minVu) {
-    dtSeconds = std::max(0.000001f, dtSeconds);
+    if (!std::isfinite(dtSeconds))
+        dtSeconds = 0.000001f;
+    dtSeconds = std::clamp(dtSeconds, 0.000001f, 1.0f);
 
     const bool isFalling = (targetDb < value_);
     const float freq = isFalling ? freqNeg_ : freqPos_;
