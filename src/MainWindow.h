@@ -61,8 +61,8 @@ class MainWindow final : public QMainWindow {
 
     // A mola roda no timer da GUI (dt real), não no thread de áudio: a
     // cadência visual fica independente do quantum/latência do PipeWire.
-    VUBallistics ballisticsL_{AudioCapture::kDefaultMinVu};
-    VUBallistics ballisticsR_{AudioCapture::kDefaultMinVu};
+    VUBallistics ballisticsL_;
+    VUBallistics ballisticsR_;
     QElapsedTimer renderClock_;
     qint64 lastRenderNs_ = 0;
 

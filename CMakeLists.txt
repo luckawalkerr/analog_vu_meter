@@ -97,6 +97,8 @@ add_executable(analog_vu_meter
     src/AudioCapture.h
     src/VuAudioDsp.cpp
     src/VuAudioDsp.h
+    src/VuMeterModel.cpp
+    src/VuMeterModel.h
     src/VUMeterScale.cpp
     src/VUMeterScale.h
     src/VUMeterSkin.h
@@ -192,12 +194,12 @@ add_executable(test_scale tests/test_scale.cpp src/VUMeterScale.cpp)
 target_include_directories(test_scale PRIVATE src)
 target_link_libraries(test_scale PRIVATE Qt6::Core)
 
-# Teste do DSP (RMS, gate de repouso do batente, convergência em silêncio)
-add_executable(test_dsp test_dsp.cpp src/VuAudioDsp.cpp src/VUBallistics.cpp)
+# Testes do modelo físico, DSP, balística e escala
+add_executable(test_dsp test_dsp.cpp src/VuAudioDsp.cpp src/VUBallistics.cpp src/VuMeterModel.cpp)
 target_include_directories(test_dsp PRIVATE src)
 
 # Smoke test do importador de skin AIMP
-if(ANALOGVU_HAS_LIBZIP)
+if(ANALOGVU_HAS_LIBZIP AND EXISTS ${CMAKE_SOURCE_DIR}/tests/test_skin_import.cpp)
     add_executable(test_skin_import tests/test_skin_import.cpp)
     target_include_directories(test_skin_import PRIVATE src ${LIBZIP_INCLUDE_DIR})
     target_link_libraries(test_skin_import PRIVATE Qt6::Core analog_vu_skin_importer ${LIBZIP_LIBRARY})

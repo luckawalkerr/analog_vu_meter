@@ -11,7 +11,8 @@ struct VuReferenceOptions {
 };
 
 struct VuAudioDspState {
-    // Removemos o prevL/prevR pois não usamos mais pré-ênfase (o VU real não tem)
+    // Kept for backend state-copy compatibility (macOS copies these fields);
+    // the physical model no longer uses the 20 ms RMS smoother.
     float rmsL_smooth = 0.0f;
     float rmsR_smooth = 0.0f;
     bool meterAwake = false;
@@ -49,13 +50,12 @@ void processInterleavedFloatAudioInSlices(const float* data,
                                           float& outVuL,
                                           float& outVuR);
 
-// Calcula apenas o alvo do VU (RMS, integrador 20 ms, dBFS, referência e
-// gate de repouso), sem rodar a mola. O thread de áudio publica esse alvo e
-// a GUI integra a mola no seu próprio timer: a cadência visual fica
-// independente do quantum/latência do PipeWire. Blocos grandes são fatiados
-// em 50 ms para o integrador RMS avançar em tempo real. outWokeUp é true
-// quando o medidor acordou do repouso nesta chamada (a mola deve resetar
-// para o alvo).
+// Calcula apenas o alvo do VU (retificador de óxido de cobre, média de
+// corrente, nível VU equivalente e gate de repouso), sem rodar a mola.
+// O thread de áudio publica esse alvo e a GUI integra a mola linear em
+// corrente no seu próprio timer: a cadência visual fica independente do
+// quantum/latência do PipeWire. outWokeUp é true quando o medidor acordou
+// do repouso nesta chamada (a mola deve resetar para o alvo).
 void processInterleavedFloatAudioToTargets(const float* data,
                                            unsigned int frames,
                                            unsigned int channels,

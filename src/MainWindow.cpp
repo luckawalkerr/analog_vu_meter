@@ -17,6 +17,7 @@
 #endif
 #include "SkinPickerDialog.h"
 #include "StereoVUMeterWidget.h"
+#include "VuMeterModel.h"
 #include "version.h"
 
 namespace {
@@ -56,13 +57,10 @@ AudioCapture::Options effectiveAudioOptions(AudioCapture::Options options) {
 void applyVuRange(AudioCapture& audio, const VUSkinPackage* package) {
     if (!package) {
         audio.setVuRange(AudioCapture::kDefaultMinVu, AudioCapture::kDefaultMaxVu);
-        audio.setBallisticsMobility(0.10f, 0.05f);
         return;
     }
     const VUMeterCalibration& calib = package->single.calib;
     audio.setVuRange(static_cast<float>(calib.minLevel), static_cast<float>(calib.maxLevel));
-    audio.setBallisticsMobility(static_cast<float>(calib.mobilityPos),
-                                static_cast<float>(calib.mobilityNeg));
 }
 
 } // namespace
@@ -130,22 +128,30 @@ void MainWindow::updateMeterAnimation() {
     const float targetR = audio_.targetRightVuDb();
     const float minVu = audio_.minVu();
     const float maxVu = audio_.maxVu();
-    const float mPos = audio_.ballisticsMobilityPos();
-    const float mNeg = audio_.ballisticsMobilityNeg();
-    ballisticsL_.setMobility(mPos, mNeg);
-    ballisticsR_.setMobility(mPos, mNeg);
 
-    float vuL = 0.0f;
-    float vuR = 0.0f;
+    // The movement is linear in normalized coil current; the skin's printed
+    // scale table stays the final VU-to-angle reticle.
+    const float targetDeflectionL =
+        static_cast<float>(VuMeterModel::normalizedCurrentForLevelDb(targetL));
+    const float targetDeflectionR =
+        static_cast<float>(VuMeterModel::normalizedCurrentForLevelDb(targetR));
+
+    float deflectionL = 0.0f;
+    float deflectionR = 0.0f;
     if (audio_.consumeVuReset()) {
-        vuL = std::clamp(targetL, minVu, maxVu);
-        vuR = std::clamp(targetR, minVu, maxVu);
-        ballisticsL_.reset(vuL);
-        ballisticsR_.reset(vuR);
+        deflectionL = targetDeflectionL;
+        deflectionR = targetDeflectionR;
+        ballisticsL_.reset(deflectionL);
+        ballisticsR_.reset(deflectionR);
     } else {
-        vuL = std::clamp(ballisticsL_.process(targetL, dt, minVu), minVu, maxVu);
-        vuR = std::clamp(ballisticsR_.process(targetR, dt, minVu), minVu, maxVu);
+        deflectionL = ballisticsL_.process(targetDeflectionL, dt);
+        deflectionR = ballisticsR_.process(targetDeflectionR, dt);
     }
+
+    const float vuL = std::clamp(
+        static_cast<float>(VuMeterModel::levelDbFromNormalizedCurrent(deflectionL)), minVu, maxVu);
+    const float vuR = std::clamp(
+        static_cast<float>(VuMeterModel::levelDbFromNormalizedCurrent(deflectionR)), minVu, maxVu);
     meter_->setLevels(vuL, vuR);
 }
 

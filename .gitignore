@@ -11,8 +11,10 @@
 
 # Prova formal (CBMC/TLA+) rastreada; saidas geradas ficam de fora.
 !tests/
+!tests/test_scale.cpp
 !tests/formal/
 !tests/formal/**
+!test_dsp.cpp
 tests/formal/states/
 tests/formal/tla/states/
 tests/formal/tla/*_TTrace_*
