@@ -25,6 +25,9 @@ tests/formal/tla/*_TTrace_*
 !images/
 !images/**
 
+!fonts/
+!fonts/**
+
 .projectmem/events.jsonl
 .projectmem/watch.pid
 .projectmem/watch.log
