@@ -12,8 +12,8 @@
 
 #include <QByteArray>
 #include <QDebug>
-#include <QElapsedTimer>
 #include <QPair>
+#include <QTimer>
 #include <pulse/pulseaudio.h>
 
 namespace {
@@ -40,9 +40,11 @@ void convertCaptureToFloat(pa_sample_format_t format, const void* src, float* ds
         std::memcpy(dst, src, samples * sizeof(float));
         break;
     case PA_SAMPLE_S32LE: {
-        const auto* in = static_cast<const int32_t*>(src);
+        const auto* in = static_cast<const uint8_t*>(src);
         for (size_t i = 0; i < samples; ++i) {
-            dst[i] = static_cast<float>(in[i]) / 2147483648.0f;
+            int32_t v = 0;
+            std::memcpy(&v, in + i * sizeof(v), sizeof(v));
+            dst[i] = static_cast<float>(v) / 2147483648.0f;
         }
         break;
     }
@@ -59,9 +61,11 @@ void convertCaptureToFloat(pa_sample_format_t format, const void* src, float* ds
         break;
     }
     case PA_SAMPLE_S16LE: {
-        const auto* in = static_cast<const int16_t*>(src);
+        const auto* in = static_cast<const uint8_t*>(src);
         for (size_t i = 0; i < samples; ++i) {
-            dst[i] = static_cast<float>(in[i]) / 32768.0f;
+            int16_t v = 0;
+            std::memcpy(&v, in + i * sizeof(v), sizeof(v));
+            dst[i] = static_cast<float>(v) / 32768.0f;
         }
         break;
     }
@@ -185,12 +189,18 @@ pa_usec_t nextIdleTickRt() {
 
 } // namespace
 
+constexpr int kStreamSetupTimeoutMs = 2000;
+
 AudioCapture::AudioCapture(const Options& options, QObject* parent)
     : QObject(parent), options_(options), currentDeviceUID_(options.deviceName) {
     const bool refValid = std::isfinite(options_.referenceDbfs);
     refDbfs_.store(refValid ? options_.referenceDbfs : -14.0, std::memory_order_relaxed);
     refDbfsOverride_.store(refValid && options_.referenceDbfsOverride, std::memory_order_relaxed);
     deviceType_.store(options_.deviceType, std::memory_order_relaxed);
+
+    switchTimer_ = new QTimer(this);
+    switchTimer_->setInterval(10);
+    connect(switchTimer_, &QTimer::timeout, this, &AudioCapture::pollDeviceSwitch);
 }
 
 AudioCapture::~AudioCapture() { stop(); }
@@ -258,6 +268,10 @@ bool AudioCapture::start(QString* errorOut) {
 }
 
 void AudioCapture::stop() {
+    if (switchTimer_)
+        switchTimer_->stop();
+    switchInProgress_ = false;
+    pendingSwitchUid_.clear();
     if (!running_.exchange(false)) {
         return;
     }
@@ -386,6 +400,38 @@ void AudioCapture::idle_timeout_callback(pa_mainloop_api* api, pa_time_event* e,
     }
 }
 
+void AudioCapture::pollDeviceSwitch() {
+    if (!switchInProgress_)
+        return;
+    const int state = streamState_.load(std::memory_order_acquire);
+    if (state == 0)
+        return;
+
+    QString error;
+    if (state != 1) {
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        error = lastErrorMessage_;
+        if (error.isEmpty())
+            error = QStringLiteral("Failed to start PulseAudio stream");
+    }
+    const QString uid = pendingSwitchUid_;
+    if (state == 1) {
+        switchTimer_->stop();
+        switchInProgress_ = false;
+        pendingSwitchUid_.clear();
+        currentDeviceUID_ = uid;
+        emit deviceChanged(uid);
+        emit deviceSwitchFinished(uid, true, QString());
+        return;
+    }
+    stop();
+    finishDeviceSwitch(uid, false, error);
+}
+
+void AudioCapture::finishDeviceSwitch(const QString& deviceUID, bool ok, const QString& error) {
+    emit deviceSwitchFinished(deviceUID, ok, error);
+}
+
 bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
     // Stop current capture
     stop();
@@ -408,41 +454,24 @@ bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
     options_.deviceType = deviceUID.endsWith(QLatin1String(".monitor")) ? 0 : 1;
     deviceType_.store(options_.deviceType, std::memory_order_relaxed);
 
-    if (!start(errorOut)) {
+    if (!start(errorOut))
         return false;
-    }
 
-    // Stream setup runs asynchronously on the PA thread. Wait for it so a
-    // true return means a live recording stream, not just a running context.
-    constexpr int kStreamSetupTimeoutMs = 2000;
-    int state = 0;
-    QElapsedTimer waitTimer;
-    waitTimer.start();
-    while (waitTimer.elapsed() < kStreamSetupTimeoutMs) {
-        state = streamState_.load(std::memory_order_acquire);
-        if (state != 0)
-            break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-
-    if (state != 1) {
+    // Stream setup runs asynchronously on the PA thread. Return immediately;
+    // the GUI is notified through deviceSwitchFinished() on READY/FAILED or
+    // timeout, without blocking the event loop.
+    pendingSwitchUid_ = deviceUID;
+    switchInProgress_ = true;
+    switchTimer_->start();
+    QTimer::singleShot(kStreamSetupTimeoutMs, this, [this, deviceUID]() {
+        if (!switchInProgress_ || pendingSwitchUid_ != deviceUID)
+            return;
+        switchTimer_->stop();
+        switchInProgress_ = false;
+        pendingSwitchUid_.clear();
         stop();
-        if (errorOut) {
-            QString lastError;
-            {
-                std::lock_guard<std::mutex> lock(errorMutex_);
-                lastError = lastErrorMessage_;
-            }
-            *errorOut = (state == 2 && !lastError.isEmpty())
-                            ? lastError
-                            : QStringLiteral("Timed out waiting for PulseAudio stream");
-        }
-        return false;
-    }
-
-    currentDeviceUID_ = deviceUID;
-    emit deviceChanged(deviceUID);
-
+        finishDeviceSwitch(deviceUID, false, QStringLiteral("Timed out waiting for PulseAudio stream"));
+    });
     return true;
 }
 
@@ -460,9 +489,9 @@ void AudioCapture::setReferenceDbfs(double value) {
 }
 
 void AudioCapture::setVuRange(float minVu, float maxVu) {
-    // Guard against a malformed skin (MinLevel >= MaxLevel): std::clamp
-    // with lo > hi is undefined. Keep the previous range instead.
-    if (!(minVu < maxVu))
+    // Guard against a malformed skin (MinLevel >= MaxLevel) or non-finite
+    // limits: std::clamp with lo > hi or NaN is undefined. Keep previous range.
+    if (!std::isfinite(minVu) || !std::isfinite(maxVu) || !(minVu < maxVu))
         return;
     minVu_.store(minVu, std::memory_order_relaxed);
     maxVu_.store(maxVu, std::memory_order_relaxed);

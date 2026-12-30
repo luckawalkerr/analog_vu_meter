@@ -32,6 +32,8 @@ struct timeval;
 #include <pulse/def.h>
 #endif
 
+class QTimer;
+
 class AudioCapture final : public QObject {
     Q_OBJECT
 
@@ -103,6 +105,8 @@ class AudioCapture final : public QObject {
   signals:
     void errorOccurred(const QString& message);
     void deviceChanged(const QString& deviceUID);
+    // Emitted asynchronously when a runtime switchDevice() finishes.
+    void deviceSwitchFinished(const QString& deviceUID, bool ok, const QString& error);
 
   private:
 #if defined(__APPLE__)
@@ -197,6 +201,13 @@ class AudioCapture final : public QObject {
     // e causavam click na troca de dispositivo.
     VuAudioDspState dspState_;
     std::vector<float> floatBuffer_;
+
+    // Asynchronous device switch polling (GUI thread only).
+    QTimer* switchTimer_ = nullptr;
+    QString pendingSwitchUid_;
+    bool switchInProgress_ = false;
+    void pollDeviceSwitch();
+    void finishDeviceSwitch(const QString& deviceUID, bool ok, const QString& error);
 
     // Watchdog state (PA mainloop thread only, except the atomic clock).
     std::atomic<qint64> lastCallbackMs_{0};

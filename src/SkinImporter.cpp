@@ -11,9 +11,12 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
+#include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+
+#include <memory>
 
 #if defined(ANALOGVU_HAS_LIBZIP) && (ANALOGVU_HAS_LIBZIP == 1)
 #include <zip.h>
@@ -56,6 +59,24 @@ QMap<QString, QString> lowerNameToActualFile(const QDir& dir) {
 
 #if defined(ANALOGVU_HAS_LIBZIP) && (ANALOGVU_HAS_LIBZIP == 1)
 constexpr zip_uint64_t kMaxExtractedBytes = 100ULL * 1024ULL * 1024ULL;
+constexpr zip_uint64_t kMaxZipEntries = 256;
+
+struct ZipCloser {
+    void operator()(zip_t* z) const noexcept {
+        if (z)
+            zip_close(z);
+    }
+};
+
+struct ZipFileCloser {
+    void operator()(zip_file_t* f) const noexcept {
+        if (f)
+            zip_fclose(f);
+    }
+};
+
+using ZipPtr = std::unique_ptr<zip_t, ZipCloser>;
+using ZipFilePtr = std::unique_ptr<zip_file_t, ZipFileCloser>;
 
 bool isSafeZipEntryPath(const QString& entryName) {
     return isSafeRelativeAssetPath(entryName);
@@ -79,23 +100,19 @@ bool mkpathOrError(const QString& path, QString* errorOut) {
 
 bool extractEntryToFile(zip_t* za, zip_uint64_t index, const QString& entryName, const QString& outPath,
                         ExtractBudget& budget, QString* errorOut) {
-    zip_file_t* zf = zip_fopen_index(za, index, 0);
+    ZipFilePtr zf(zip_fopen_index(za, index, 0));
     if (!zf)
         return setError(errorOut, QStringLiteral("Failed to open ZIP entry: %1").arg(entryName));
 
-    QFile out(outPath);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        zip_fclose(zf);
+    QSaveFile out(outPath);
+    if (!out.open(QIODevice::WriteOnly))
         return setError(errorOut, QStringLiteral("Failed to write file: %1").arg(outPath));
-    }
 
     char buf[64 * 1024];
     while (true) {
-        const zip_int64_t bytes = zip_fread(zf, buf, sizeof(buf));
-        if (bytes < 0) {
-            zip_fclose(zf);
+        const zip_int64_t bytes = zip_fread(zf.get(), buf, sizeof(buf));
+        if (bytes < 0)
             return setError(errorOut, QStringLiteral("Failed reading ZIP entry: %1").arg(entryName));
-        }
         if (bytes == 0)
             break;
 
@@ -103,13 +120,12 @@ bool extractEntryToFile(zip_t* za, zip_uint64_t index, const QString& entryName,
             return setError(errorOut, QStringLiteral("ZIP contents exceed size limit"));
         budget.remaining -= static_cast<zip_uint64_t>(bytes);
 
-        if (out.write(buf, bytes) != bytes) {
-            zip_fclose(zf);
+        if (out.write(buf, bytes) != bytes)
             return setError(errorOut, QStringLiteral("Short write: %1").arg(outPath));
-        }
     }
 
-    zip_fclose(zf);
+    if (!out.commit())
+        return setError(errorOut, QStringLiteral("Failed to finalize file: %1").arg(outPath));
     return true;
 }
 
@@ -153,7 +169,7 @@ class ZipReader {
         }
 
         int err = 0;
-        zip_t* za = zip_open(zipFilePath.toUtf8().constData(), ZIP_RDONLY, &err);
+        ZipPtr za(zip_open(zipFilePath.toUtf8().constData(), ZIP_RDONLY, &err));
         if (!za) {
             if (errorOut) {
                 zip_error_t ze;
@@ -165,28 +181,25 @@ class ZipReader {
             return false;
         }
 
-        const zip_int64_t n = zip_get_num_entries(za, 0);
-        if (n < 0) {
-            if (errorOut)
-                *errorOut = QStringLiteral("Failed to read ZIP directory");
-            zip_close(za);
-            return false;
-        }
+        const zip_int64_t n = zip_get_num_entries(za.get(), 0);
+        if (n < 0)
+            return setError(errorOut, QStringLiteral("Failed to read ZIP directory"));
+        if (static_cast<zip_uint64_t>(n) > kMaxZipEntries)
+            return setError(errorOut, QStringLiteral("ZIP contains too many entries"));
         ExtractBudget budget;
         for (zip_uint64_t i = 0; i < static_cast<zip_uint64_t>(n); ++i) {
-            if (!extractEntry(za, i, destDir, budget, errorOut)) {
-                zip_close(za);
+            if (!extractEntry(za.get(), i, destDir, budget, errorOut))
                 return false;
-            }
         }
-
-        zip_close(za);
         return true;
     }
 };
 #endif
 
 bool tryCopyFile(const QString& srcPath, const QString& dstPath, QString* errorOut) {
+    const QString failName = qEnvironmentVariable("ANALOGVU_TEST_FAIL_COPY");
+    if (!failName.isEmpty() && QFileInfo(srcPath).fileName() == failName)
+        return setError(errorOut, QStringLiteral("Failed to copy %1 -> %2").arg(srcPath, dstPath));
     if (QFileInfo(dstPath).exists()) {
         QFile::remove(dstPath);
     }
@@ -228,23 +241,8 @@ qreal readRealAny(const QSettings& ini, const QStringList& keys, qreal fallback,
     return fallback;
 }
 
-VUMeterCalibration defaultCalibration() {
-    VUMeterCalibration c;
-    c.minAngle = -47;
-    c.minLevel = -20;
-    c.zeroAngle = 20;
-    c.zeroLevel = 0;
-    c.maxAngle = 47;
-    c.maxLevel = 3;
-    c.pivotX = 310;
-    c.pivotY = 362;
-    c.mobilityNeg = 0.05;
-    c.mobilityPos = 0.10;
-    return c;
-}
-
 VUMeterCalibration parseCalibrationGroup(QSettings& ini, const QString& groupName, QStringList* warnings) {
-    VUMeterCalibration c = defaultCalibration();
+    VUMeterCalibration c = defaultVUMeterCalibration();
 
     ini.beginGroup(groupName);
     c.minAngle = readIntAny(ini, {"MinAngle"}, c.minAngle, warnings);
@@ -259,6 +257,11 @@ VUMeterCalibration parseCalibrationGroup(QSettings& ini, const QString& groupNam
     c.mobilityPos = readRealAny(ini, {"MobilityPositive"}, c.mobilityPos, warnings);
     ini.endGroup();
 
+    if (!isValidVUMeterCalibration(c)) {
+        if (warnings)
+            warnings->push_back(QStringLiteral("Invalid calibration in [%1]; using defaults").arg(groupName));
+        return defaultVUMeterCalibration();
+    }
     return c;
 }
 
@@ -366,38 +369,20 @@ MeterSet parseMeterSet(QSettings& ini, bool isStereo, QStringList* warnings) {
     return m;
 }
 
-bool prepareSkinDir(const QString& baseName, QDir* skinDirOut, QString* finalNameOut, QString* errorOut) {
-    const QString skinsRootPath =
-        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/skins");
+QString uniqueSkinDirName(const QDir& skinsRoot, const QString& baseName) {
+    QString name = baseName;
+    for (int i = 2; skinsRoot.exists(name); ++i)
+        name = QStringLiteral("%1-%2").arg(baseName).arg(i);
+    return name;
+}
 
-    QDir skinsRoot(skinsRootPath);
-    if (!skinsRoot.exists() && !QDir().mkpath(skinsRoot.absolutePath())) {
-        *errorOut = QStringLiteral("Failed to create skins directory: %1").arg(skinsRoot.absolutePath());
-        return false;
+bool ensureStagingSubdirs(const QDir& skinDir, QString* errorOut) {
+    if (QDir().mkpath(skinDir.filePath(QStringLiteral("single"))) &&
+        QDir().mkpath(skinDir.filePath(QStringLiteral("stereo/left"))) &&
+        QDir().mkpath(skinDir.filePath(QStringLiteral("stereo/right")))) {
+        return true;
     }
-
-    QString finalDirName = baseName;
-    for (int i = 2; skinsRoot.exists(finalDirName); ++i) {
-        finalDirName = QStringLiteral("%1-%2").arg(baseName).arg(i);
-    }
-
-    const QString skinDirPath = skinsRoot.filePath(finalDirName);
-    if (!QDir().mkpath(skinDirPath)) {
-        *errorOut = QStringLiteral("Failed to create skin directory: %1").arg(skinDirPath);
-        return false;
-    }
-
-    QDir skinDir(skinDirPath);
-    if (!QDir().mkpath(skinDir.filePath(QStringLiteral("single"))) ||
-        !QDir().mkpath(skinDir.filePath(QStringLiteral("stereo/left"))) ||
-        !QDir().mkpath(skinDir.filePath(QStringLiteral("stereo/right")))) {
-        *errorOut = QStringLiteral("Failed to create skin subdirectories");
-        return false;
-    }
-
-    *skinDirOut = skinDir;
-    *finalNameOut = finalDirName;
-    return true;
+    return setError(errorOut, QStringLiteral("Failed to create skin staging subdirectories"));
 }
 
 bool copyMeterAssets(const QDir& srcRoot, const QString& face, const QString& needle, const QString& cap,
@@ -444,13 +429,18 @@ QJsonObject buildSkinJson(const QString& name, bool isStereo, const QString& imp
 }
 
 bool writeSkinJson(const QDir& skinDir, const QJsonObject& root, QString* errorOut) {
-    QFile jsonFile(skinDir.filePath(QStringLiteral("skin.json")));
-    if (!jsonFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        *errorOut = QStringLiteral("Failed to write skin.json");
+    QSaveFile jsonFile(skinDir.filePath(QStringLiteral("skin.json")));
+    const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (!jsonFile.open(QIODevice::WriteOnly)) {
+        if (errorOut)
+            *errorOut = QStringLiteral("Failed to open skin.json for writing");
         return false;
     }
-    jsonFile.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    jsonFile.close();
+    if (jsonFile.write(data) != data.size() || !jsonFile.commit()) {
+        if (errorOut)
+            *errorOut = QStringLiteral("Failed to write skin.json");
+        return false;
+    }
     return true;
 }
 
@@ -467,6 +457,65 @@ bool copyAssetsAndWriteJson(const QDir& aimpRoot, const SkinAssets& assets, cons
         return false;
     }
     return writeSkinJson(skinDir, buildSkinJson(finalDirName, assets.isStereo, zipFileName, meters), errorOut);
+}
+
+bool extractAimpZip(const QString& zipFilePath, const QDir& destDir, QString* errorOut) {
+#if defined(ANALOGVU_HAS_LIBZIP) && (ANALOGVU_HAS_LIBZIP == 1)
+    return ZipReader::extractAll(zipFilePath, destDir, errorOut);
+#else
+    (void)zipFilePath;
+    (void)destDir;
+    if (errorOut)
+        *errorOut = QStringLiteral("Skin import is disabled because libzip was not found at build time.");
+    return false;
+#endif
+}
+
+bool prepareMeterSet(const QDir& aimpRoot, SkinAssets* assets, MeterSet* meters, QStringList* warnings,
+                     QString* errorOut) {
+    const QMap<QString, QString> fileMap = lowerNameToActualFile(aimpRoot);
+    const auto iniIt = fileMap.constFind(QStringLiteral("skin.ini"));
+    if (iniIt == fileMap.constEnd())
+        return setError(errorOut, QStringLiteral("skin.ini not found in ZIP"));
+
+    if (!resolveSkinAssets(fileMap, assets))
+        return setError(errorOut, QStringLiteral("ZIP does not contain expected AIMP assets (0/1/2.png or L_*/R_* set)"));
+
+    QSettings ini(aimpRoot.filePath(iniIt.value()), QSettings::IniFormat);
+    *meters = parseMeterSet(ini, assets->isStereo, warnings);
+    return true;
+}
+
+bool stageAndCommitSkin(const QDir& aimpRoot, const SkinAssets& assets, const MeterSet& meters,
+                        const QString& baseName, const QString& zipFileName,
+                        SkinImporter::ImportResult* result) {
+    const QString skinsRootPath(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
+                                QStringLiteral("/skins"));
+    if (!QDir().mkpath(skinsRootPath))
+        return setError(&result->error, QStringLiteral("Failed to create skins directory: %1").arg(skinsRootPath));
+    QDir skinsRoot(skinsRootPath);
+    const QString finalDirName = uniqueSkinDirName(skinsRoot, sanitizedDirName(baseName));
+
+    // Stage the complete skin next to its final destination; rename only after
+    // every asset and skin.json are committed. QTemporaryDir removes staging on
+    // any early return.
+    QTemporaryDir staging(skinsRoot.filePath(QStringLiteral(".import-XXXXXX")));
+    if (!staging.isValid())
+        return setError(&result->error, QStringLiteral("Failed to create skin staging directory"));
+    const QDir skinDir(staging.path());
+    if (!ensureStagingSubdirs(skinDir, &result->error))
+        return false;
+    if (!copyAssetsAndWriteJson(aimpRoot, assets, skinDir, finalDirName, zipFileName, meters, &result->error))
+        return false;
+
+    const QString finalPath = skinsRoot.filePath(finalDirName);
+    if (!QDir().rename(staging.path(), finalPath))
+        return setError(&result->error, QStringLiteral("Failed to move imported skin into place"));
+
+    result->ok = true;
+    result->skinName = finalDirName;
+    result->skinDir = finalPath;
+    return true;
 }
 
 } // namespace
@@ -486,50 +535,18 @@ SkinImporter::ImportResult SkinImporter::importAimpZip(const QString& zipFilePat
         return result;
     }
 
-#if !defined(ANALOGVU_HAS_LIBZIP) || (ANALOGVU_HAS_LIBZIP == 0)
-    result.error = QStringLiteral("Skin import is disabled because libzip was not found at build time.");
-    return result;
-#else
     QString zipError;
-    if (!ZipReader::extractAll(zipFilePath, QDir(tmp.path()), &zipError)) {
+    if (!extractAimpZip(zipFilePath, QDir(tmp.path()), &zipError)) {
         result.error = zipError;
         return result;
     }
-#endif
 
     const QDir aimpRoot = findAimpRootDir(QDir(tmp.path()));
-    const QMap<QString, QString> fileMap = lowerNameToActualFile(aimpRoot);
-
-    const auto iniIt = fileMap.constFind(QStringLiteral("skin.ini"));
-    if (iniIt == fileMap.constEnd()) {
-        result.error = QStringLiteral("skin.ini not found in ZIP");
-        return result;
-    }
-
     SkinAssets assets;
-    if (!resolveSkinAssets(fileMap, &assets)) {
-        result.error = QStringLiteral("ZIP does not contain expected AIMP assets (0/1/2.png or L_*/R_* set)");
+    MeterSet meters;
+    if (!prepareMeterSet(aimpRoot, &assets, &meters, &result.warnings, &result.error))
         return result;
-    }
 
-    QSettings ini(aimpRoot.filePath(iniIt.value()), QSettings::IniFormat);
-    const MeterSet meters = parseMeterSet(ini, assets.isStereo, &result.warnings);
-
-    QDir skinDir;
-    QString finalDirName;
-    QString dirError;
-    if (!prepareSkinDir(sanitizedDirName(zipInfo.completeBaseName()), &skinDir, &finalDirName, &dirError)) {
-        result.error = dirError;
-        return result;
-    }
-
-    if (!copyAssetsAndWriteJson(aimpRoot, assets, skinDir, finalDirName, zipInfo.fileName(), meters,
-                                &result.error)) {
-        return result;
-    }
-
-    result.ok = true;
-    result.skinName = finalDirName;
-    result.skinDir = skinDir.absolutePath();
+    stageAndCommitSkin(aimpRoot, assets, meters, zipInfo.completeBaseName(), zipInfo.fileName(), &result);
     return result;
 }

@@ -21,6 +21,20 @@ inline bool isSafeRelativeAssetPath(const QString& rel) {
     return true;
 }
 
+// Lexical containment is not enough once symlinks exist inside the skin
+// directory: verify the canonical target still lives under the base.
+inline bool canonicalTargetUnderBase(const QString& baseAbs, const QFileInfo& candidateInfo) {
+    if (!candidateInfo.exists() && !candidateInfo.isSymLink())
+        return true;
+    const QString baseCanonical = QFileInfo(baseAbs).canonicalFilePath();
+    const QString targetCanonical = candidateInfo.canonicalFilePath();
+    if (baseCanonical.isEmpty() || targetCanonical.isEmpty())
+        return false;
+    const QString canonicalPrefix =
+        baseCanonical.endsWith(QLatin1Char('/')) ? baseCanonical : baseCanonical + QLatin1Char('/');
+    return targetCanonical == baseCanonical || targetCanonical.startsWith(canonicalPrefix);
+}
+
 // Joins rel under baseDir and verifies the cleaned result stays inside baseDir.
 inline bool resolvePathUnderDir(const QDir& baseDir, const QString& relPath, QString* absOut) {
     if (!isSafeRelativeAssetPath(relPath))
@@ -29,6 +43,8 @@ inline bool resolvePathUnderDir(const QDir& baseDir, const QString& relPath, QSt
     const QString candidate = QDir::cleanPath(baseDir.absoluteFilePath(relPath));
     const QString prefix = baseAbs.endsWith(QLatin1Char('/')) ? baseAbs : baseAbs + QLatin1Char('/');
     if (!candidate.startsWith(prefix))
+        return false;
+    if (!canonicalTargetUnderBase(baseAbs, QFileInfo(candidate)))
         return false;
     if (absOut)
         *absOut = candidate;

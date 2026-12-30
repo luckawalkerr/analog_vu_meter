@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -16,20 +17,8 @@
 
 namespace {
 
-VUMeterCalibration defaultCalibration() {
-    VUMeterCalibration c;
-    c.minAngle = -47;
-    c.minLevel = -20;
-    c.zeroAngle = 20;
-    c.zeroLevel = 0;
-    c.maxAngle = 47;
-    c.maxLevel = 3;
-    c.pivotX = 310;
-    c.pivotY = 362;
-    c.mobilityNeg = 0.05;
-    c.mobilityPos = 0.10;
-    return c;
-}
+constexpr qreal kMaxSkinImageSide = 8192.0;
+constexpr qreal kMaxSkinImagePixels = 16.0 * 1024.0 * 1024.0;
 
 int jsonInt(const QJsonObject& o, const QString& key, int fallback, QStringList* warnings) {
     const QJsonValue v = o.value(key);
@@ -42,7 +31,7 @@ int jsonInt(const QJsonObject& o, const QString& key, int fallback, QStringList*
 
 qreal jsonReal(const QJsonObject& o, const QString& key, qreal fallback, QStringList* warnings) {
     const QJsonValue v = o.value(key);
-    if (!v.isUndefined() && v.isDouble())
+    if (!v.isUndefined() && v.isDouble() && std::isfinite(v.toDouble()))
         return v.toDouble();
     if (!v.isUndefined() && warnings)
         warnings->push_back(QStringLiteral("Invalid or missing real field: %1").arg(key));
@@ -59,7 +48,7 @@ QString jsonString(const QJsonObject& o, const QString& key, const QString& fall
 }
 
 VUMeterCalibration parseCalibration(const QJsonObject& o, QStringList* warnings) {
-    VUMeterCalibration c = defaultCalibration();
+    VUMeterCalibration c = defaultVUMeterCalibration();
 
     c.minAngle = jsonInt(o, QStringLiteral("minAngle"), c.minAngle, warnings);
     c.minLevel = jsonInt(o, QStringLiteral("minLevel"), c.minLevel, warnings);
@@ -72,6 +61,11 @@ VUMeterCalibration parseCalibration(const QJsonObject& o, QStringList* warnings)
     c.mobilityNeg = jsonReal(o, QStringLiteral("mobilityNeg"), c.mobilityNeg, warnings);
     c.mobilityPos = jsonReal(o, QStringLiteral("mobilityPos"), c.mobilityPos, warnings);
 
+    if (!isValidVUMeterCalibration(c)) {
+        if (warnings)
+            warnings->push_back(QStringLiteral("Invalid calibration; falling back to built-in defaults"));
+        return defaultVUMeterCalibration();
+    }
     return c;
 }
 
@@ -81,54 +75,56 @@ VUMeterScaleTable scaleTableFromCalibration(const VUMeterCalibration& c) {
             {static_cast<float>(c.maxLevel), static_cast<float>(c.maxAngle)}};
 }
 
-VUMeterScaleTable sanitizeScaleTable(VUMeterScaleTable t) {
-    t.erase(std::remove_if(t.begin(), t.end(),
-                           [](const auto& p) { return !std::isfinite(p.first) || !std::isfinite(p.second); }),
-            t.end());
-    std::sort(t.begin(), t.end(), [](const auto& a0, const auto& a1) { return a0.first < a1.first; });
-    VUMeterScaleTable out;
-    out.reserve(t.size());
-    for (const auto& p : t) {
-        if (out.isEmpty() || p.first > out.last().first)
-            out.push_back(p);
+VUMeterScaleTable fallbackScaleTable(const VUMeterCalibration& fallbackCalib) {
+    const VUMeterScaleTable fallback = sanitizeScaleTable(scaleTableFromCalibration(fallbackCalib));
+    return fallback.size() >= 2 ? fallback : builtInDefaultScaleTable();
+}
+
+VUMeterScaleTable parseScaleEntries(const QJsonArray& a) {
+    VUMeterScaleTable t;
+    t.reserve(a.size());
+    for (const QJsonValue& e : a) {
+        if (!e.isObject())
+            continue;
+        const QJsonObject o = e.toObject();
+        const QJsonValue levelV = o.value(QStringLiteral("level"));
+        const QJsonValue angleV = o.value(QStringLiteral("angle"));
+        if (!levelV.isDouble() || !angleV.isDouble())
+            continue;
+        t.push_back({static_cast<float>(levelV.toDouble()), static_cast<float>(angleV.toDouble())});
     }
-    return out;
+    return t;
 }
 
 VUMeterScaleTable parseScaleTable(const QJsonValue& v, const VUMeterCalibration& fallbackCalib, QStringList* warnings) {
     if (!v.isArray()) {
         if (!v.isUndefined() && warnings)
             warnings->push_back(QStringLiteral("scaleTable is not an array; falling back to calibration triple"));
-        const VUMeterScaleTable fallback = sanitizeScaleTable(scaleTableFromCalibration(fallbackCalib));
-        return fallback.size() >= 2 ? fallback : builtInDefaultScaleTable();
+        return fallbackScaleTable(fallbackCalib);
     }
 
     const QJsonArray a = v.toArray();
-    VUMeterScaleTable t;
-    t.reserve(a.size());
-
-    for (const QJsonValue& e : a) {
-        if (!e.isObject())
-            continue;
-        const QJsonObject o = e.toObject();
-
-        const QJsonValue levelV = o.value(QStringLiteral("level"));
-        const QJsonValue angleV = o.value(QStringLiteral("angle"));
-        if (!levelV.isDouble() || !angleV.isDouble())
-            continue;
-
-        t.push_back({static_cast<float>(levelV.toDouble()), static_cast<float>(angleV.toDouble())});
+    if (a.size() > kMaxScaleTablePoints) {
+        if (warnings)
+            warnings->push_back(QStringLiteral("scaleTable exceeds maximum point count; falling back"));
+        return builtInDefaultScaleTable();
     }
 
-    t = sanitizeScaleTable(std::move(t));
+    const VUMeterScaleTable t = sanitizeScaleTable(parseScaleEntries(a));
     if (t.size() < 2) {
         if (warnings)
             warnings->push_back(QStringLiteral("scaleTable had no valid entries; falling back to calibration triple"));
-        const VUMeterScaleTable fallback = sanitizeScaleTable(scaleTableFromCalibration(fallbackCalib));
-        return fallback.size() >= 2 ? fallback : builtInDefaultScaleTable();
+        return fallbackScaleTable(fallbackCalib);
     }
-
     return t;
+}
+
+bool imageDimensionsAllowed(const QSize& size) {
+    if (!size.isValid() || size.width() <= 0 || size.height() <= 0)
+        return false;
+    if (size.width() > kMaxSkinImageSide || size.height() > kMaxSkinImageSide)
+        return false;
+    return static_cast<qreal>(size.width()) * static_cast<qreal>(size.height()) <= kMaxSkinImagePixels;
 }
 
 bool loadPixmap(QPixmap* out, const QString& absPath, QStringList* warnings) {
@@ -137,6 +133,12 @@ bool loadPixmap(QPixmap* out, const QString& absPath, QStringList* warnings) {
     if (!QFileInfo::exists(absPath)) {
         if (warnings)
             warnings->push_back(QStringLiteral("Missing asset: %1").arg(absPath));
+        return false;
+    }
+    QImageReader reader(absPath);
+    if (!imageDimensionsAllowed(reader.size())) {
+        if (warnings)
+            warnings->push_back(QStringLiteral("Image dimensions rejected: %1").arg(absPath));
         return false;
     }
     if (!out->load(absPath)) {

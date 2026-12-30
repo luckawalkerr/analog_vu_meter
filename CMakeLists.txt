@@ -9,6 +9,8 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC OFF)
 set(CMAKE_AUTORCC ON)
 
+enable_testing()
+
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
 
 # Generate version config header
@@ -193,14 +195,37 @@ endif()
 add_executable(test_scale tests/test_scale.cpp src/VUMeterScale.cpp)
 target_include_directories(test_scale PRIVATE src)
 target_link_libraries(test_scale PRIVATE Qt6::Core)
+add_test(NAME test_scale COMMAND test_scale)
 
 # Testes do modelo físico, DSP, balística e escala
 add_executable(test_dsp test_dsp.cpp src/VuAudioDsp.cpp src/VUBallistics.cpp src/VuMeterModel.cpp)
 target_include_directories(test_dsp PRIVATE src)
+add_test(NAME test_dsp COMMAND test_dsp)
 
 # Smoke test do importador de skin AIMP
 if(ANALOGVU_HAS_LIBZIP AND EXISTS ${CMAKE_SOURCE_DIR}/tests/test_skin_import.cpp)
     add_executable(test_skin_import tests/test_skin_import.cpp)
     target_include_directories(test_skin_import PRIVATE src ${LIBZIP_INCLUDE_DIR})
     target_link_libraries(test_skin_import PRIVATE Qt6::Core analog_vu_skin_importer ${LIBZIP_LIBRARY})
+    add_test(NAME test_skin_import COMMAND test_skin_import)
+endif()
+
+# Testes de carregamento de skin e limites de imagem
+add_executable(test_skin_manager tests/test_skin_manager.cpp src/SkinManager.cpp src/SkinManager.h
+               src/VUMeterScale.cpp)
+target_include_directories(test_skin_manager PRIVATE src)
+target_link_libraries(test_skin_manager PRIVATE Qt6::Gui)
+add_test(NAME test_skin_manager COMMAND test_skin_manager)
+set_tests_properties(test_skin_manager PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+# Teste de validação de faixa de escala na captura Linux
+if(NOT APPLE)
+    add_executable(test_audio_capture tests/test_audio_capture.cpp src/AudioCapture_linux.cpp src/AudioCapture.h
+                   src/VuAudioDsp.cpp src/VUBallistics.cpp src/VuMeterModel.cpp)
+    target_include_directories(test_audio_capture PRIVATE src ${PULSEAUDIO_INCLUDE_DIRS})
+    target_link_libraries(test_audio_capture PRIVATE Qt6::Core ${PULSEAUDIO_LIBRARIES})
+    if(PULSEAUDIO_CFLAGS_OTHER)
+        target_compile_options(test_audio_capture PRIVATE ${PULSEAUDIO_CFLAGS_OTHER})
+    endif()
+    add_test(NAME test_audio_capture COMMAND test_audio_capture)
 endif()

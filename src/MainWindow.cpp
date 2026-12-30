@@ -42,11 +42,20 @@ AudioCapture::Options effectiveAudioOptions(AudioCapture::Options options) {
     }
 
     // Referência dBFS persiste entre execuções (CLI continua autoritativo
-    // quando explicitamente setado — referenceDbfsOverride é true).
+    // quando explicitamente setado — referenceDbfsOverride é true). Sem
+    // escolha salva, mantém override=false para o DSP usar o default por tipo
+    // de dispositivo (-14 dBFS sistema, -0 dBFS microfone).
     if (!options.referenceDbfsOverride) {
-        const int savedRef = appSettings().value(QStringLiteral("audio/referenceDbfs"), -14).toInt();
-        options.referenceDbfs = savedRef;
-        options.referenceDbfsOverride = true;   // consome a decisão
+        const QSettings settings = appSettings();
+        const QString key = QStringLiteral("audio/referenceDbfs");
+        if (settings.contains(key)) {
+            bool ok = false;
+            const int savedRef = settings.value(key).toInt(&ok);
+            if (ok && savedRef >= -60 && savedRef <= 24) {
+                options.referenceDbfs = savedRef;
+                options.referenceDbfsOverride = true;
+            }
+        }
     }
     return options;
 }
@@ -92,6 +101,22 @@ MainWindow::MainWindow(const AudioCapture::Options& options, QWidget* parent)
         QMessageBox::warning(this, tr("Audio capture error"), message);
     });
 
+    connect(&audio_, &AudioCapture::deviceSwitchFinished, this,
+            [this](const QString& deviceUID, bool ok, const QString& error) {
+                if (ok) {
+                    appSettings().setValue(QStringLiteral("audioSource"), deviceUID);
+                    return;
+                }
+                if (!error.isEmpty() && error != lastErrorMessage_) {
+                    lastErrorMessage_ = error;
+                    errorDialogTimer_.start();
+                    QMessageBox::warning(this,
+                                         tr("Device Switch Failed"),
+                                         tr("Failed to switch device.\n\nError: %1").arg(error));
+                }
+                QTimer::singleShot(0, this, &MainWindow::refreshDeviceMenu);
+            });
+
     QString err;
     if (!audio_.start(&err)) {
         // Show warning but continue - widget should still appear
@@ -103,7 +128,7 @@ MainWindow::MainWindow(const AudioCapture::Options& options, QWidget* parent)
     }
     auto* timer = new QTimer(this);
     timer->setTimerType(Qt::PreciseTimer);
-    timer->setInterval(17);
+    timer->setInterval(16);
     renderClock_.start();
     lastRenderNs_ = renderClock_.nsecsElapsed();
     connect(timer, &QTimer::timeout, this, &MainWindow::updateMeterAnimation);
@@ -422,6 +447,7 @@ void MainWindow::onDeviceSelected(QAction* action) {
         return;
     }
 
+    const QString requestedText = action->text();
     QString err;
     if (!audio_.switchDevice(deviceUID, &err)) {
         // Register this message so the queued errorOccurred signal for the
@@ -430,15 +456,16 @@ void MainWindow::onDeviceSelected(QAction* action) {
         errorDialogTimer_.start();
         QMessageBox::warning(this,
                              tr("Device Switch Failed"),
-                             tr("Failed to switch to device: %1\n\nError: %2").arg(action->text()).arg(err));
+                             tr("Failed to switch to device: %1\n\nError: %2").arg(requestedText).arg(err));
 
         // Refresh menu to restore correct selection. Deferred: clearing the
         // menu destroys the QAction that is still on the triggered() stack.
         QTimer::singleShot(0, this, &MainWindow::refreshDeviceMenu);
-    } else {
-        // Persist only confirmed switches so a failed one is not restored
+    } else if (audio_.currentDeviceUID() == deviceUID) {
+        // Synchronous backends (macOS) already finished the switch here.
         appSettings().setValue(QStringLiteral("audioSource"), deviceUID);
     }
+    // Linux finishes asynchronously and persists on deviceSwitchFinished().
 }
 
 void MainWindow::onReferenceSelected(QAction* action) {

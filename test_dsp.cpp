@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -62,9 +63,44 @@ std::vector<float> makeSquare(unsigned int frames,
     }
     return data;
 }
+
+void checkDefaultReferences() {
+    const float minVu = -20.0f;
+    const float maxVu = 3.0f;
+    const int deviceTypes[] = {0, 1};
+    for (int deviceType : deviceTypes) {
+        const double ref = deviceType == 1 ? 0.0 : -14.0;
+        const std::vector<float> sine = makeSine(4800, 2, 0.0, ref);
+        VuReferenceOptions options;
+        options.deviceType = deviceType;
+        options.referenceDbfsOverride = false;
+        VuAudioDspState state;
+        float outL = 0.0f;
+        float outR = 0.0f;
+        bool woke = false;
+        processInterleavedFloatAudioToTargets(sine.data(), 4800, 2, 48000.0f, options, state,
+                                              minVu, maxVu, outL, outR, woke);
+        check(near(outL, 0.0, 0.05),
+              deviceType == 1 ? "mic default reference is 0 dBFS" : "system default reference is -14 dBFS");
+        check(near(outR, 0.0, 0.05), "default reference target R matches");
+    }
+    const std::vector<float> sine = makeSine(4800, 2, 0.0, -14.0);
+    VuReferenceOptions options;
+    options.referenceDbfsOverride = true;
+    options.referenceDbfs = std::numeric_limits<double>::quiet_NaN();
+    VuAudioDspState state;
+    float outL = 0.0f;
+    float outR = 0.0f;
+    bool woke = false;
+    processInterleavedFloatAudioToTargets(sine.data(), 4800, 2, 48000.0f, options, state,
+                                          minVu, maxVu, outL, outR, woke);
+    check(near(outL, 0.0, 0.05), "non-finite override falls back to system default");
+}
+
 } // namespace
 
 int main() {
+    checkDefaultReferences();
     // Physical rectifier table: 1.0 at 0 VU, p ~ 1.2 signature at the top.
     const double r0 = VuMeterModel::normalizedCurrentForLevelDb(0.0);
     const double r3 = VuMeterModel::normalizedCurrentForLevelDb(3.0);

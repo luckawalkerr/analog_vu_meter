@@ -4,6 +4,8 @@
 !LICENSE
 !README.md
 !CMakeLists.txt
+!docs/
+!docs/**
 !.clang-format
 
 !src/
@@ -12,6 +14,9 @@
 # Prova formal (CBMC/TLA+) rastreada; saidas geradas ficam de fora.
 !tests/
 !tests/test_scale.cpp
+!tests/test_skin_import.cpp
+!tests/test_skin_manager.cpp
+!tests/test_audio_capture.cpp
 !tests/formal/
 !tests/formal/**
 !test_dsp.cpp
